@@ -90,6 +90,33 @@ def make_chat_client(server):
         api_style="chat", api_key="sk-test")
 
 
+class TestSessionHeader:
+    def test_session_header_sent_and_stable(self, chat_server):
+        client = ProviderClient(
+            base_url=f"http://127.0.0.1:{chat_server.port}",
+            api_style="chat", api_key="sk-test",
+            session_header="x-opencode-session")
+        list(client.stream_chat([{"role": "user", "content": "hi"}], model="m1"))
+        first = chat_server.last_headers.get("x-opencode-session")
+        assert first, "session header missing"
+        list(client.stream_chat([{"role": "user", "content": "again"}], model="m1"))
+        assert chat_server.last_headers["x-opencode-session"] == first
+
+    def test_no_session_header_by_default(self, chat_server):
+        client = make_chat_client(chat_server)
+        list(client.stream_chat([{"role": "user", "content": "hi"}], model="m1"))
+        assert "x-opencode-session" not in chat_server.last_headers
+
+    def test_session_header_identifies_with_user_agent(self, chat_server):
+        client = ProviderClient(
+            base_url=f"http://127.0.0.1:{chat_server.port}",
+            api_style="chat", api_key="sk-test",
+            session_header="x-opencode-session")
+        list(client.stream_chat([{"role": "user", "content": "hi"}], model="m1"))
+        assert chat_server.last_headers["User-Agent"].startswith("ana/"), \
+            chat_server.last_headers.get("User-Agent")
+
+
 class TestChatCompletions:
     def test_streams_text_deltas_in_order(self, chat_server):
         client = make_chat_client(chat_server)

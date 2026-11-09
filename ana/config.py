@@ -1,7 +1,9 @@
 """Configuration for Ana: TOML file with provider definitions.
 
 Config location defaults to ~/.config/ana/config.toml. Create it with
-``ana init``. API keys live in environment variables (``api_key_env``),
+``ana init``. API keys come from environment variables (``api_key_env``)
+             or a private file (``api_key_file``, e.g. a chmod-600 key under
+             ~/.config/ana/; the file wins when both are set),
 never in the config file.
 """
 
@@ -91,10 +93,12 @@ class Provider:
     base_url: str
     api_style: str = "chat"
     api_key_env: str | None = None
+    api_key_file: str | None = None  # private key file; wins over api_key_env
     default_model: str = ""
     vision_model: str | None = None  # used automatically when images are attached
     keep_alive: str | None = None    # stay-loaded window for local servers
     vision_max_tokens: int | None = None  # output budget for image turns
+    session_header: str | None = None  # stable session-id header (Go lane)
 
     def __post_init__(self) -> None:
         if self.api_style not in VALID_API_STYLES:
@@ -108,6 +112,9 @@ class Provider:
 @dataclass(frozen=True)
 class Config:
     default_provider: str
+    # when set, image turns route here (e.g. "opencode-go") so a local
+    # chat keeps its speed while vision runs in the cheap cloud model
+    image_provider: str | None = None
     providers: dict[str, Provider] = field(default_factory=dict)
     system_prompt: str = ""
 
@@ -122,7 +129,23 @@ class Config:
                 f"(known: {known})") from None
 
     def resolve_key(self, provider: Provider) -> str | None:
-        """Return the provider API key from the environment, or None."""
+        """Return the provider API key from a file or the environment.
+
+        api_key_file wins when set: a chmod-600 private file works without
+        any shell export (compositor sessions, hotkey wrappers).
+        """
+        if provider.api_key_file:
+            path = Path(provider.api_key_file).expanduser()
+            try:
+                value = path.read_text().strip()
+            except OSError as exc:
+                raise ConfigError(
+                    f"provider '{provider.name}': cannot read key file "
+                    f"{path} ({exc.__class__.__name__}).") from None
+            if not value:
+                raise ConfigError(
+                    f"provider '{provider.name}': key file {path} is empty.")
+            return value
         if not provider.api_key_env:
             return None
         value = os.environ.get(provider.api_key_env)
@@ -157,7 +180,8 @@ def load_config(path: str | Path) -> Config:
     except tomllib.TOMLDecodeError as exc:
         raise ConfigError(f"invalid TOML in {path}: {exc}") from exc
 
-    known_top = {"default_provider", "providers", "system_prompt"}
+    known_top = {"default_provider", "providers", "system_prompt",
+                 "image_provider"}
     unknown = sorted(set(data) - known_top)
     if unknown:
         raise ConfigError(
@@ -171,8 +195,8 @@ def load_config(path: str | Path) -> Config:
     providers: dict[str, Provider] = {}
     for name, raw in providers_block.items():
         known_prov = {"base_url", "api_style", "api_key_env",
-                      "default_model", "vision_model", "keep_alive",
-                      "vision_max_tokens"}
+                      "api_key_file", "default_model", "vision_model",
+                      "keep_alive", "vision_max_tokens", "session_header"}
         if not isinstance(raw, dict):
             raise ConfigError(f"{path}: provider '{name}' must be a table")
         bad = sorted(set(raw) - known_prov)
@@ -185,16 +209,24 @@ def load_config(path: str | Path) -> Config:
             base_url=str(raw.get("base_url", "")),
             api_style=str(raw.get("api_style", "chat")),
             api_key_env=raw.get("api_key_env") or None,
+            api_key_file=raw.get("api_key_file") or None,
             default_model=str(raw.get("default_model", "")),
             vision_model=raw.get("vision_model") or None,
             keep_alive=raw.get("keep_alive") or None,
             vision_max_tokens=int(max_tokens) if max_tokens else None,
+            session_header=raw.get("session_header") or None,
         )
 
+    image_provider = data.get("image_provider") or None
+    if image_provider is not None and not isinstance(image_provider, str):
+        raise ConfigError(f"{path}: image_provider must be a string")
     cfg = Config(
         default_provider=default_provider,
+        image_provider=image_provider,
         providers=providers,
         system_prompt=str(data.get("system_prompt", "")),
     )
     cfg.provider()  # validates default_provider exists
+    if image_provider is not None:
+        cfg.provider(image_provider)  # validates image_provider exists
     return cfg

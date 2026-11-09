@@ -203,10 +203,44 @@ def search(query: str, limit: int = 5) -> str:
     return "\n".join(lines)
 
 
+_OBSERVATIONS_LIMIT = 12
+_CONTEXT_MAX_BYTES = 1600
+
+
+def _render_context(observations) -> str:
+    """Compact block of real memories from the raw observations list.
+
+    The Engram /context composition injects session lists and raw user
+    prompts — exactly the noise the model kept quoting back. Here only
+    the durable observations carry, byte-capped.
+    """
+    if not isinstance(observations, list) or not observations:
+        return ""
+    lines = ["## Ana's memory (durable, recent first)"]
+    used = len(lines[0]) + 1
+    for obs in observations:
+        if not isinstance(obs, dict):
+            continue
+        title = str(obs.get("title", "")).strip()
+        content = str(obs.get("content", "")).strip()
+        kind = str(obs.get("type", "fact")).strip()
+        if not title:
+            continue
+        line = f"- [{kind}] **{title}**: {content}"
+        extra = len(line.encode()) + 1
+        if used + extra > _CONTEXT_MAX_BYTES:
+            break
+        lines.append(line)
+        used += extra
+    return "\n".join(lines) if len(lines) > 1 else ""
+
+
 def session_context() -> str:
     """Ana's memory context for the system prompt, cached per process.
 
-    Fetched at most once per process; ``""`` when memory is disabled or
+    Fetched at most once per process: the project's recent durable
+    OBSERVATIONS (never the /context composition with its session
+    lists and raw prompt logs). ``""`` when memory is disabled or
     Engram is unusable — the turn engine must keep working either way.
     """
     global _context_cache
@@ -214,12 +248,12 @@ def session_context() -> str:
         return ""
     if _context_cache is None:
         try:
-            data = _get("/context", project=_project(), max_bytes=2000)
+            obs = _get("/observations", project=_project(),
+                       limit=_OBSERVATIONS_LIMIT)
         except MemoryUnavailable:
             _context_cache = ""
         else:
-            _context_cache = (str(data.get("context", ""))
-                              if isinstance(data, dict) else "")
+            _context_cache = _render_context(obs)
     return _context_cache
 
 

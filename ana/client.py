@@ -11,6 +11,7 @@ ProviderClient talks to one backend endpoint. Supported styles:
 from __future__ import annotations
 
 import json
+import uuid
 from collections.abc import Iterator
 
 import httpx
@@ -77,6 +78,7 @@ class ProviderClient:
         timeout: float = 120.0,
         keep_alive: str | None = None,
         vision_max_tokens: int | None = None,
+        session_header: str | None = None,
     ) -> None:
         if api_style not in ("chat", "anthropic"):
             raise ValueError(f"unknown api_style: {api_style!r}")
@@ -87,6 +89,10 @@ class ProviderClient:
         self.timeout = timeout
         self.keep_alive = keep_alive
         self.vision_max_tokens = vision_max_tokens
+        # Conveyors like the OpenCode Go lane want a stable per-conversation
+        # session id (one uuid per client = one conversation/REPL run).
+        self.session_header = session_header
+        self._session_id = uuid.uuid4().hex if session_header else None
 
     @classmethod
     def from_provider(cls, config, provider, **kwargs) -> "ProviderClient":
@@ -96,6 +102,7 @@ class ProviderClient:
             api_key=config.resolve_key(provider),
             keep_alive=getattr(provider, "keep_alive", None),
             vision_max_tokens=getattr(provider, "vision_max_tokens", None),
+            session_header=getattr(provider, "session_header", None),
             **kwargs,
         )
 
@@ -126,6 +133,10 @@ class ProviderClient:
 
     def _headers(self) -> dict[str, str]:
         headers = {"Content-Type": "application/json"}
+        if self.session_header and self._session_id:
+            # the Go lane also wants the client to identify itself
+            headers["User-Agent"] = "ana/0.1"
+            headers[self.session_header] = self._session_id
         if self.api_key is not None:
             if self.api_style == "anthropic":
                 headers["x-api-key"] = self.api_key

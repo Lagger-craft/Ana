@@ -95,6 +95,67 @@ class TestApiKey:
         with pytest.raises(ConfigError, match="TEST_API_KEY"):
             cfg.resolve_key(cfg.providers["p"])
 
+    def test_resolve_key_from_file(self, tmp_path, monkeypatch):
+        monkeypatch.delenv("TEST_API_KEY", raising=False)
+        keyfile = tmp_path / "opencode.key"
+        keyfile.write_text("sk-file-secret\n")
+        keyfile.chmod(0o600)
+        cfg = Config(
+            default_provider="p",
+            providers={"p": Provider(
+                name="p", base_url="https://example.invalid/v1",
+                api_key_file=str(keyfile), default_model="m1")},
+        )
+        assert cfg.resolve_key(cfg.providers["p"]) == "sk-file-secret"
+
+    def test_resolve_key_file_missing_raises_actionable(self, tmp_path, monkeypatch):
+        monkeypatch.delenv("TEST_API_KEY", raising=False)
+        cfg = Config(
+            default_provider="p",
+            providers={"p": Provider(
+                name="p", base_url="https://example.invalid/v1",
+                api_key_file=str(tmp_path / "nope.key"), default_model="m1")},
+        )
+        with pytest.raises(ConfigError, match="nope.key"):
+            cfg.resolve_key(cfg.providers["p"])
+
+    def test_resolve_key_file_tilde_expands(self, tmp_path, monkeypatch, home):
+        monkeypatch.delenv("TEST_API_KEY", raising=False)
+        keyfile = home / "keys" / "opencode.key"
+        keyfile.parent.mkdir()
+        keyfile.write_text("sk-tilde-secret\n")
+        cfg = Config(
+            default_provider="p",
+            providers={"p": Provider(
+                name="p", base_url="https://example.invalid/v1",
+                api_key_file="~/keys/opencode.key", default_model="m1")},
+        )
+        assert cfg.resolve_key(cfg.providers["p"]) == "sk-tilde-secret"
+
+    def test_resolve_key_file_wins_over_env(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("TEST_API_KEY", "sk-from-env")
+        keyfile = tmp_path / "opencode.key"
+        keyfile.write_text("sk-from-file\n")
+        cfg = Config(
+            default_provider="p",
+            providers={"p": Provider(
+                name="p", base_url="https://example.invalid/v1",
+                api_key_env="TEST_API_KEY", api_key_file=str(keyfile),
+                default_model="m1")},
+        )
+        assert cfg.resolve_key(cfg.providers["p"]) == "sk-from-file"
+
+    def test_load_parses_api_key_file(self, tmp_path):
+        p = tmp_path / "config.toml"
+        p.write_text(
+            'default_provider = "p"\n'
+            '[providers.p]\n'
+            'base_url = "https://example.invalid/v1"\n'
+            'api_key_file = "~/keys/opencode.key"\n'
+        )
+        cfg = load_config(p)
+        assert cfg.providers["p"].api_key_file == "~/keys/opencode.key"
+
     def test_resolve_key_not_required_ok(self, tmp_path):
         cfg = Config(
             default_provider="p",
@@ -103,6 +164,12 @@ class TestApiKey:
                 api_key_env=None, default_model="m1")},
         )
         assert cfg.resolve_key(cfg.providers["p"]) is None
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    return tmp_path
 
 
 def _write_config(tmp_path, text):

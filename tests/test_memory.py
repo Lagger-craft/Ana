@@ -262,12 +262,32 @@ class TestSearch:
 class TestSessionContext:
     def test_fetched_once_and_cached_per_process(self, monkeypatch):
         calls = []
-        answer = {"context": "## Memory from Previous Sessions\n\n- hola"}
+        answer = [
+            {"id": 5, "type": "preference", "title": "Hábito de mate",
+             "content": "toma mate todas las mañanas"},
+            {"id": 6, "type": "fact", "title": "Color favorito",
+             "content": "el azul"},
+        ]
         monkeypatch.setattr(memory, "_get", _fake_get(calls, answer))
-        assert memory.session_context().startswith("## Memory")
-        assert memory.session_context().startswith("## Memory")
-        assert calls == [("/context", {"project": "ana-asistente",
-                                       "max_bytes": 2000})]
+        ctx = memory.session_context()
+        assert "mate" in ctx and "el azul" in ctx
+        # injected block carries real memories only: no session lists,
+        # no raw prompt logs — that noise is what Ana kept quoting
+        assert "Recent Sessions" not in ctx
+        assert "Recent User Prompts" not in ctx
+        assert calls == [("/observations", {"project": "ana-asistente",
+                                            "limit": 12})]
+        assert memory.session_context() is ctx   # cached: one attempt
+
+    def test_context_bytes_are_capped(self, monkeypatch):
+        answer = [{"id": n, "type": "fact", "title": f"obs {n}",
+                   "content": "x" * 400} for n in range(30)]
+        monkeypatch.setattr(memory, "_get", _fake_get([], answer))
+        assert len(memory.session_context().encode()) <= 1600
+
+    def test_empty_observations_render_an_empty_context(self, monkeypatch):
+        monkeypatch.setattr(memory, "_get", _fake_get([], []))
+        assert memory.session_context() == ""
 
     def test_unavailable_context_is_empty_and_attempted_once(self, monkeypatch):
         calls = []
