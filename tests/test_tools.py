@@ -2,6 +2,7 @@
 Engram-backed memory tools."""
 
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -148,7 +149,7 @@ class TestToolInstances:
         assert set(reg.names()) == {
             "web_search", "hypr_active_window", "hypr_workspaces",
             "hypr_monitors", "hypr_version", "hypr_devices", "system_info",
-            "current_time", "memory_save", "memory_search"}
+            "current_time", "memory_save", "memory_search", "screenshot"}
 
 
 # --------------------------------------------- current_time (S8+)
@@ -284,3 +285,43 @@ class TestTimezoneDefault:
         out = tools.call("current_time", {})
         first = out.splitlines()[0]
         assert "T" in first       # ISO line stays machine-readable
+
+
+# ------------------------------------------------ screenshot tool (S17 v2)
+
+
+class TestScreenshotTool:
+    def test_screenshot_returns_toolresult_with_image(self, monkeypatch,
+                                                      tmp_path):
+        import ana.look as look_mod
+        from ana.agent import ToolResult
+
+        shot = tmp_path / "live.png"
+        shot.write_bytes(b"fakescreen")
+
+        def fake_run(cmd, **kw):
+            Path(cmd[-1]).write_bytes(b"fakescreen")
+            class _P:
+                returncode = 0
+                stderr = ""
+            return _P()
+
+        monkeypatch.setattr(look_mod, "_run", fake_run)
+        from ana.tools import _screenshot
+        out = _screenshot({})
+        assert isinstance(out, ToolResult)
+        assert "attached" in out.text
+        assert out.image["media_type"].startswith("image/")
+        assert out.image["data"]  # base64 of the capture
+
+    def test_screenshot_degrades_to_honest_string(self, monkeypatch):
+        import ana.look as look_mod
+
+        def fake_run(cmd, **kw):
+            raise FileNotFoundError()
+
+        monkeypatch.setattr(look_mod, "_run", fake_run)
+        from ana.tools import _screenshot
+        out = _screenshot({})
+        assert isinstance(out, str)
+        assert "do not retry" in out or "unavailable" in out

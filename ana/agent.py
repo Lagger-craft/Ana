@@ -19,6 +19,20 @@ class AgentError(Exception):
 
 
 @dataclass(frozen=True)
+class ToolResult:
+    """Tool return with an optional same-turn image (S17.
+
+    ``text`` is what the model reads in the tool message; ``image`` is
+    the shared {media_type, data(base64)} dict — when present, run_agent
+    injects a synthetic user turn with it right after this round's tool
+    results, and later rounds switch to the caller's vision model
+    (vision_model/image_client, falling back to the same client/model).
+    """
+    text: str
+    image: dict | None = None
+
+
+@dataclass(frozen=True)
 class Tool:
     name: str
     description: str
@@ -68,6 +82,8 @@ class ToolRegistry:
 
 
 def _stringify(value: Any) -> str:
+    if isinstance(value, ToolResult):
+        return value.text
     if isinstance(value, str):
         return value
     return json.dumps(value, ensure_ascii=False)
@@ -82,24 +98,32 @@ def run_agent(
     on_tool: Callable[[str, dict], None] | None = None,
     system: str | None = None,
     max_rounds: int = 4,
+    vision_model: str | None = None,
+    image_client=None,
 ) -> list[dict]:
     """Run one user turn with tools; return the updated history.
 
     ``messages`` must END with the user message. Text is streamed to
     ``emit`` as it arrives; ``on_tool(name, args)`` is called just
-    before each tool runs so callers can surface progress.
+    before each tool runs so callers can surface progress. When a tool
+    returns a ``ToolResult`` that carries an image, a synthetic user
+    message attaches it for the NEXT round, and the remaining rounds
+    stream from ``image_client`` with ``vision_model`` (defaulting to
+    the same client/model), so tools can "show" the screen mid-turn.
     """
-    style = client.api_style
-    tools = registry.to_spec(style) if len(registry) else None
+    active_client = client
+    active_model = model
+    tools = registry.to_spec(active_client.api_style) if len(registry) else None
     if messages[-1]["role"] != "user":
         raise AgentError("messages must end with the user turn")
 
     for _round in range(max_rounds):
+        style = active_client.api_style
         reply_text: list[str] = []
         calls: list[dict] = []
         reasoning_noted = False
-        for event in client.stream_turn(messages, model, system=system,
-                                        tools=tools):
+        for event in active_client.stream_turn(messages, active_model,
+                                               system=system, tools=tools):
             if event["type"] == "text":
                 reply_text.append(event["content"])
                 emit(event["content"])
@@ -130,6 +154,7 @@ def run_agent(
                 })
             messages.append({"role": "assistant", "content": blocks})
             results: list[dict] = []
+            injected_image = None
             for call in calls:
                 if on_tool:
                     on_tool(call["name"], call["arguments"])
@@ -144,7 +169,20 @@ def run_agent(
                         "type": "tool_result", "tool_use_id": call["id"],
                         "content": f"tool error: {exc}",
                     })
+                else:
+                    if isinstance(value, ToolResult) and value.image:
+                        injected_image = value.image
             messages.append({"role": "user", "content": results})
+            if injected_image is not None:
+                messages[-1]["content"].append({
+                    "type": "image", "source": {
+                        "type": "base64",
+                        "media_type": injected_image["media_type"],
+                        "data": injected_image["data"],
+                    }})
+                active_client = image_client or active_client
+                active_model = vision_model or active_model
+                tools = None
         else:
             assistant_msg: dict = {"role": "assistant",
                                    "content": "".join(reply_text) or None,
@@ -159,6 +197,7 @@ def run_agent(
                                        },
                                    } for c in calls]}
             messages.append(assistant_msg)
+            injected_image = None
             for call in calls:
                 if on_tool:
                     on_tool(call["name"], call["arguments"])
@@ -167,10 +206,25 @@ def run_agent(
                     content = _stringify(value)
                 except AgentError as exc:
                     content = f"tool error: {exc}"
+                else:
+                    if isinstance(value, ToolResult) and value.image:
+                        injected_image = value.image
                 messages.append({
                     "role": "tool", "tool_call_id": call["id"],
                     "content": content,
                 })
+            if injected_image is not None:
+                messages.append({
+                    "role": "user",
+                    "content": "(the tool attached an image: look at it)",
+                    "images": [injected_image],
+                })
+                active_client = image_client or active_client
+                active_model = vision_model or active_model
+                # the remaining rounds only need to DESCRIBE the image:
+                # some gateways choke (or hang) on vision+tool schemas in
+                # the same payload — tools already did their job
+                tools = None
 
     raise AgentError(
         f"model kept requesting tool rounds (limit {max_rounds}); stopping")

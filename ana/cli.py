@@ -33,8 +33,11 @@ from .voice.stt import (default_max_seconds, mic_label, min_peak_db,
 
 StreamFn = Callable[..., Iterator[str]]
 
+from .look import LookError
+from .look import capture as _look_capture
+
 COMMAND_HELP = (
-    "commands: /exit, /new, /model [name], /provider [name], "
+    "commands: /exit, /new, /look [text], /model [name], /provider [name], "
     "/tools [on|off|list], /voice [on|off|status]")
 
 
@@ -211,6 +214,17 @@ def run_repl(
                         pending_images.append(arg)
                         emit(f"(img añadida: {arg})")
                 continue
+            elif cmd == "look":
+                try:
+                    shot = str(_look_capture())
+                except LookError as exc:
+                    emit(f"error: {exc}")
+                    continue
+                pending_images.append(shot)
+                if not arg:
+                    emit(f"(look queued: {shot})")
+                    continue
+                line = arg  # fall through: the turn below sends text+capture
             elif cmd == "model":
                 if arg:
                     model = arg
@@ -399,6 +413,36 @@ def _system_prompt(cfg: Config) -> str | None:
     return block
 
 
+def _image_round_params(cfg: Config, provider_name: str):
+    """(vision_model, image_client) for tool-injected screens (S17).
+
+    Only set when image_provider is configured AND differs from the
+    active provider: a mid-run screenshot then streams the analysis
+    from the cheap cloud vision model even on local voice rounds.
+    """
+    p = cfg.provider(provider_name)
+    override = cfg.image_provider
+    if not override or override == p.name:
+        return None, None
+    ip = cfg.provider(override)
+    return (ip.vision_model or ip.default_model,
+            _turn_client(cfg, override))
+
+
+def _turn_provider(cfg: Config, provider: str, has_images: bool) -> str:
+    """Provider for this turn: image_provider wins on image turns.
+
+    Lets a local default (fast voice, free chat) route just the photo
+    rounds to the cheap cloud vision model configured in the provider's
+    own table.
+    """
+    if has_images:
+        override = cfg.image_provider
+        if override:
+            return cfg.provider(override).name
+    return provider
+
+
 def _do_turn(cfg, provider, models, model, history, line, emit,
              current_stream, tools_on, active_registry, client_fx, max_rounds,
              images=None):
@@ -413,6 +457,8 @@ def _do_turn(cfg, provider, models, model, history, line, emit,
     """
     has_images = bool(images)
     base_len = len(history)
+    active_provider = provider
+    provider = _turn_provider(cfg, provider, has_images)
     history.append(_user_message(line, images))
     active_model = _model_for_turn(
         cfg.provider(provider), model, has_images=has_images,
@@ -423,14 +469,23 @@ def _do_turn(cfg, provider, models, model, history, line, emit,
     try:
         if used_tools:
             client = client_fx if client_fx is not None else _turn_client(cfg, provider)
+            vision_model, image_client = _image_round_params(cfg, provider)
             run_agent(
                 client, history, active_model, active_registry,
                 emit=emit, system=system, max_rounds=max_rounds,
                 on_tool=lambda name, args: emit(f"⚙ {name}({args})"),
+                vision_model=vision_model, image_client=image_client,
             )
         else:
-            _plain_stream(history, active_model, system, emit,
-                          current_stream, client_fx)
+            if client_fx is None and provider != active_provider:
+                # the override provider streams for this turn: the
+                # current_stream closure belongs to the active provider
+                client = _turn_client(cfg, provider)
+                _plain_stream(history, active_model, system, emit,
+                              None, client)
+            else:
+                _plain_stream(history, active_model, system, emit,
+                              current_stream, client_fx)
     except (ProviderError, ConfigError, AgentError) as exc:
         msg = str(exc)
         if used_tools and "HTTP 4" in msg:
@@ -646,6 +701,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--image", "-i", action="append", metavar="RUTA",
                         help="image to attach to -m (png/jpg/webp/gif); "
                              "the provider's vision_model is used for it")
+    parser.add_argument("--look", action="store_true",
+                        help="attach a fresh screen capture (grim, wayland) "
+                             "to -m and ask about what is on screen")
 
     args = parser.parse_args(argv)
 
@@ -666,8 +724,15 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.message:
             cfg = load_config(cfg_path)
-            p = cfg.provider(args.provider)
-            attached = args.image or []
+            provider_name = (args.provider or cfg.default_provider)
+            p = cfg.provider(provider_name)
+            attached = list(args.image or [])
+            if args.look:
+                attached.append(str(_look_capture()))
+            if attached:
+                # image_provider override: photos analyze on the cheap
+                # cloud vision model even when the chat provider is local
+                p = cfg.provider(_turn_provider(cfg, provider_name, True))
             user_msg = _user_message(args.message, attached)
             model = args.model or (
                 p.vision_model if attached and p.vision_model
@@ -681,14 +746,14 @@ def main(argv: list[str] | None = None) -> int:
                     print()
                 else:
                     run_agent(
-                        _turn_client(cfg, args.provider),
+                        _turn_client(cfg, p.name),
                         [user_msg],
                         model, _default_registry(),
                         emit=lambda t: print(t, end="", flush=True),
                         system=_system_prompt(cfg),
                     )
                     print()
-            except (ProviderError, ConfigError, AgentError) as exc:
+            except (ProviderError, ConfigError, AgentError, LookError) as exc:
                 print(f"error: {exc}", file=sys.stderr)
                 return 1
             return 0

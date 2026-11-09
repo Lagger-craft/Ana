@@ -65,13 +65,17 @@ To let Ana search the web, also export `TAVILY_API_KEY`
 .venv/bin/ana chat               # same as bare `ana`
 .venv/bin/ana -m "busca que hay de nuevo en hyprland"  # may search with TAVILY_API_KEY
 .venv/bin/ana -m "info del sistema"                    # picks system_info tool
+.venv/bin/ana --look -m "¿qué está pasando en mi pantalla?"  # + TAVILY: cloud vision; grim capture attached
 .venv/bin/ana init               # (re)create the starter config
 .venv/bin/ana talk               # headless voice hotkey round (see Voice)
 ```
 
 REPL commands: `/exit`, `/new` (clear history), `/model [name]`,
 `/provider [name]`, `/tools [on|off|list]`, `/voice [on|off|status]`,
-`/img <ruta>` (queue images for the next message).
+`/img <ruta>` (queue images for the next message), `/look [texto]`
+(S16: one grim capture — Wayland/Hyprland — queued for the next
+message, or answered on the spot when text follows, e.g.
+`/look ¿qué error muestra la terminal?`).
 
 ### TUI (Phase 4)
 
@@ -87,6 +91,7 @@ REPL — the TUI is a frontend, not a fork.
 - Chat panel streams the same reply texts; the status bar shows model,
   provider, tools state and the pending-image count.
 - Commands: `/model [name]`, `/provider [name]`, `/new`, `/img <ruta>`,
+  `/look [texto]` (capture the screen and ask about it),
   `/voice [on|off|status]`, `/exit` (Ctrl+Q also quits). Voice is on by
   default: an empty Enter is push-to-talk, and `--stt`/`--tts` select
   the backends exactly like in the REPL.

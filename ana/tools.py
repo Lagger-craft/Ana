@@ -17,7 +17,9 @@ from datetime import datetime, timezone as _timezone
 from zoneinfo import ZoneInfo
 
 from . import memory
-from .agent import Tool, ToolRegistry
+from .agent import Tool, ToolRegistry, ToolResult
+from .look import capture as _capture_screen
+from .look import LookError as _LookError
 
 TAVILY_URL = "https://api.tavily.com/search"
 
@@ -149,6 +151,31 @@ def _memory_save(args: dict) -> str:
         return f"memoria no disponible: {exc.__class__.__name__}: {exc}"
 
 
+def _screenshot(args: dict) -> "str | ToolResult":
+    """Capture the screen; same-turn image on success (S17).
+
+    Grim (Hyprland/wlroots; the KDE spectacle fallback is pending). A
+    capture failure MUST read as an honest one-line string the model
+    can understand and stop retrying — never raise. On success the png
+    rides back as a ToolResult image and run_agent injects it into THIS
+    turn; nothing stays on disk.
+    """
+    try:
+        path = _capture_screen()
+    except _LookError as exc:
+        return (f"screenshot unavailable: {exc} — do not retry this tool")
+    from .cli import _encode_image
+    try:
+        image = _encode_image(path)
+    except (ValueError, OSError) as exc:
+        return f"screenshot failed: {exc}"
+    finally:
+        path.unlink(missing_ok=True)
+    return ToolResult(
+        text="Screenshot captured and attached to this conversation.",
+        image=image)
+
+
 def _memory_search(args: dict) -> str:
     """Search via ana.memory; same graceful-degradation contract."""
     query = str(args.get("query") or "").strip()
@@ -162,6 +189,15 @@ def _memory_search(args: dict) -> str:
 
 def build_default_tools() -> ToolRegistry:
     reg = ToolRegistry()
+    reg.register(Tool(
+        name="screenshot",
+        description=(
+            "Capture the user's screen right now and look at it. Use when "
+            "the user asks about what is visible on their monitor. Capture "
+            "failure reads as an unavailable note — never retry it."),
+        parameters={"type": "object", "properties": {}},
+        fn=_screenshot,
+    ))
     reg.register(Tool(
         name="web_search",
         description=(

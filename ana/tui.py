@@ -15,11 +15,14 @@ import sys
 import threading
 import time
 
+from .look import LookError, capture as _look_capture
+
 ANA_TUI_WELCOME = (
     "¡Hola! Soy Ana. Escribime, o con /voice on presioná Enter con el "
-    "campo vacío para hablar. Comandos: /help · /model · /provider · "
-    "/img · /voice · /tools · /new. Herramientas disponibles incluyen "
-    "current_time (hora y fecha), system_info y web_search.")
+    "campo vacío para hablar. Comandos: /help · /look · /model · "
+    "/provider · /img · /voice · /tools · /new. Herramientas "
+    "disponibles incluyen current_time (hora y fecha), system_info y "
+    "web_search.")
 
 ANA_TUI_HELP = (
     "Comandos:\n"
@@ -29,6 +32,7 @@ ANA_TUI_HELP = (
     "/voice [on|off|status]   voice: empty-Enter = push-to-talk,\n"
     "                   replies spoken (voxtype STT, Kokoro TTS)\n"
     "/img <ruta>        attach an image to the next message\n"
+    "/look [texto]      capture the screen and ask about it\n"
     "/new               clear this conversation\n"
     "/exit (Ctrl+Q)     leave\n"
     "Tools of note: current_time (hora/fecha), system_info, "
@@ -430,6 +434,18 @@ class AnaApp(App if _TEXTUAL_INSTALLED else object):
                     self.pending_images.append(arg)
                     self._note(f"(img añadida: {arg})")
                     self._refresh_status()
+        elif cmd == "look":
+            try:
+                shot = str(_look_capture())
+            except LookError as exc:
+                self._note(f"error: {exc}")
+            else:
+                self.pending_images.append(shot)
+                self._refresh_status()
+                if not arg:
+                    self._note(f"(look queued: {shot})")
+                else:
+                    self._run_turn(arg)  # text + capture on the same turn
         else:
             self._note(f"unknown command: /{cmd}")
 

@@ -6,6 +6,7 @@ from pathlib import Path
 import types
 import pytest
 
+from ana import cli
 from ana.cli import main, parse_command, run_repl
 from ana.client import ProviderError
 from ana.config import CONFIG_TEMPLATE, ConfigError, write_template
@@ -28,6 +29,72 @@ def cfg(tmp_path) -> object:
     path = tmp_path / "config.toml"
     write_template(path)
     return path
+
+
+@pytest.fixture
+def fake_look(tmp_path, monkeypatch):
+    """Ana's screen-capture seam returns a real tiny png."""
+    shot = tmp_path / "fake-look.png"
+    shot.write_bytes(b"fakepng")
+    monkeypatch.setattr(cli, "_look_capture", lambda: shot)
+    return shot
+
+
+class TestLook:
+    def test_look_flag_attaches_capture_to_message(self, cfg, fake_look,
+                                                   monkeypatch):
+        import base64
+        seen: dict = {}
+
+        def fake_stream(messages, model, system=None):
+            seen["messages"] = messages
+            yield "ok"
+
+        monkeypatch.setattr(cli, "build_stream", lambda *a, **kw: fake_stream)
+        rc = main(["--no-tools", "--look", "-m", "que ves?",
+                   "--config", str(cfg)])
+        assert rc == 0
+        images = seen["messages"][0]["images"]
+        assert len(images) == 1
+        assert images[0]["data"] == base64.b64encode(b"fakepng").decode()
+
+    def test_repl_look_with_text_runs_turn_with_capture(self, cfg, fake_look):
+        seen: dict = {}
+
+        def stream(msgs, model, system=None):
+            seen["images"] = list(msgs[0].get("images", []))
+            yield "mirada ok"
+
+        history = run_repl(cfg_path=cfg,
+                           lines=["/look ¿qué ves?", "/exit"], stream=stream)
+        assert len(seen["images"]) == 1
+        assert "mirada ok" in history[-1]["content"]
+
+    def test_repl_look_without_text_queues_for_next_message(
+            self, cfg, fake_look):
+        seen: dict = {}
+
+        def stream(msgs, model, system=None):
+            seen["images"] = list(msgs[0].get("images", []))
+            yield "hola ok"
+
+        run_repl(cfg_path=cfg, lines=["/look", "hola", "/exit"],
+                 stream=stream)
+        assert len(seen["images"]) == 1
+
+    def test_repl_look_failure_leaves_a_plain_turn(self, cfg, monkeypatch,
+                                                   capsys):
+        import ana.look as look_mod
+
+        def boom():
+            raise look_mod.LookError("no compositor found")
+
+        monkeypatch.setattr(cli, "_look_capture", boom)
+        history = run_repl(
+            cfg_path=cfg, lines=["/look", "hola", "/exit"],
+            stream=lambda msgs, model, system=None: iter(["sin imagen ok"]))
+        assert "sin imagen ok" in history[-1]["content"]
+        assert "no compositor found" in capsys.readouterr().out
 
 
 class TestRepl:
@@ -462,3 +529,89 @@ class TestSystemPromptMemoryRule:
         monkeypatch.setattr(memory, "session_context", lambda: "CTX-FAKE")
         prompt = _system_prompt(load_config(cfg))
         assert self.RULE in prompt
+
+
+# ----------------------------------------- image_provider round wiring (S17)
+
+
+class TestImageRoundParams:
+    def _cfg(self, tmp_path, text):
+        p = tmp_path / "config.toml"
+        p.write_text(text)
+        return cli.load_config(p)
+
+    def test_override_gives_cloud_vision_round(self, tmp_path):
+        cfg = self._cfg(
+            tmp_path,
+            'default_provider = "local"\n'
+            'image_provider = "cloud"\n'
+            '[providers.local]\n'
+            'base_url = "http://127.0.0.1:1/v1"\n'
+            '[providers.cloud]\n'
+            'base_url = "https://example.invalid/v1"\n'
+            'default_model = "mimo-v2.6-flash"\n'
+            'vision_model = "mimo-vl"\n')
+        vm, ic = cli._image_round_params(cfg, "local")
+        assert vm == "mimo-vl"
+        assert ic.base_url == "https://example.invalid/v1"
+
+    def test_no_override_means_same_provider_round(self, tmp_path):
+        cfg = self._cfg(
+            tmp_path,
+            'default_provider = "local"\n'
+            '[providers.local]\n'
+            'base_url = "http://127.0.0.1:1/v1"\n')
+        assert cli._image_round_params(cfg, "local") == (None, None)
+
+    def test_same_provider_override_is_a_noop(self, tmp_path):
+        cfg = self._cfg(
+            tmp_path,
+            'default_provider = "cloud"\n'
+            'image_provider = "cloud"\n'
+            '[providers.cloud]\n'
+            'base_url = "https://example.invalid/v1"\n'
+            'default_model = "flash"\n')
+        assert cli._image_round_params(cfg, "cloud") == (None, None)
+
+
+# --------------------------------------------------- image_provider routing
+
+
+class TestImageProviderRouting:
+    def _cfg(self, tmp_path, text):
+        p = tmp_path / "config.toml"
+        p.write_text(text)
+        return cli.load_config(p)
+
+    def test_load_parses_image_provider_and_routes_turns(self, tmp_path):
+        cfg = self._cfg(
+            tmp_path,
+            'default_provider = "local"\n'
+            'image_provider = "cloud"\n'
+            '[providers.local]\n'
+            'base_url = "http://127.0.0.1:1/v1"\n'
+            '[providers.cloud]\n'
+            'base_url = "https://example.invalid/v1"\n')
+        assert cfg.image_provider == "cloud"
+        assert cli._turn_provider(cfg, "local", True) == "cloud"
+        assert cli._turn_provider(cfg, "local", False) == "local"
+
+    def test_image_provider_absent_keeps_provider(self, tmp_path):
+        cfg = self._cfg(
+            tmp_path,
+            'default_provider = "local"\n'
+            '[providers.local]\n'
+            'base_url = "http://127.0.0.1:1/v1"\n')
+        assert cfg.image_provider is None
+        assert cli._turn_provider(cfg, "local", True) == "local"
+
+    def test_image_provider_unknown_raises(self, tmp_path):
+        import pytest as _pytest
+
+        with _pytest.raises(cli.ConfigError, match="nope"):
+            self._cfg(
+                tmp_path,
+                'default_provider = "local"\n'
+                'image_provider = "nope"\n'
+                '[providers.local]\n'
+                'base_url = "http://127.0.0.1:1/v1"\n')

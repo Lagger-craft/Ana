@@ -222,6 +222,22 @@ class TestTuiVoice:
         assert "voice unavailable" in app.transcript
 
     @pytest.mark.asyncio
+    @pytest.mark.asyncio
+    async def test_look_command_queues_capture(self, cfg, monkeypatch, tmp_path):
+        from ana import tui
+        from ana.tui import AnaApp
+
+        shot = tmp_path / "fake-look.png"
+        shot.write_bytes(b"fakepng")
+        monkeypatch.setattr(tui, "_look_capture", lambda: shot)
+
+        app = AnaApp(cfg, tools=False)
+        async with app.run_test() as pilot:
+            await pilot.press("/", "l", "o", "o", "k", "enter")
+            for _ in range(6):
+                await pilot.pause()
+            assert app.pending_images == [str(shot)]
+
     async def test_voice_command_toggles(self, cfg):
         from ana.tui import AnaApp
 

@@ -268,3 +268,109 @@ class TestReasoningNote:
             assert not any("razonando" in t for t in emitted)
         finally:
             server.stop()
+
+
+# ------------------------------------------------- ToolResult (S17: look v2)
+
+
+class RecordingClient:
+    """In-process streaming client recording every stream_turn call."""
+
+    api_style = "chat"
+
+    def __init__(self, rounds):
+        self._rounds = list(rounds)
+        self.calls: list = []
+
+    def stream_turn(self, messages, model, system=None, tools=None):
+        self.calls.append({"messages": [dict(m) for m in messages],
+                           "model": model, "tools": tools})
+        for event in self._rounds.pop(0):
+            yield event
+        if not self._rounds:
+            self._rounds.append([{ "type": "finish" }])
+
+
+def _tool_call_events():
+    return [{"type": "tool_call", "id": "t1",
+             "name": "screenshot", "arguments": {}}]
+
+
+class TestToolImageInjection:
+    def _run(self, client, reg):
+        emitted: list = []
+        history = run_agent(
+            client, [{"role": "user", "content": "mira la pantalla"}],
+            model="m-local",
+            registry=reg,
+            emit=emitted.append,
+            vision_model="m-vision",
+            image_client=client,
+        )
+        return history, emitted
+
+    def test_toolresult_image_injected_same_turn(self):
+        from ana.agent import ToolResult
+        photo = {"media_type": "image/png", "data": "QUJD"}
+        client = RecordingClient([
+            _tool_call_events(),
+            [{"type": "text", "content": "vi"}, {"type": "finish"}],
+        ])
+        captured = {}
+
+        def fn(args):
+            captured["called"] = True
+            return ToolResult(text="screenshot attached", image=photo)
+
+        reg = ToolRegistry()
+        reg.register(Tool(name="screenshot", description="cap",
+                          parameters={"type": "object"}, fn=fn))
+        history, emitted = self._run(client, reg)
+        assert captured.get("called")
+        # round 2 rides a synthetic user message with the image attached
+        second = client.calls[1]
+        assert any(m.get("role") == "user" and m.get("images")
+                   for m in second["messages"])
+        # and the later rounds switched to the vision model
+        assert second["model"] == "m-vision"
+        assert history[-1]["content"] == "vi"
+
+    def test_toolresult_without_image_keeps_model_and_shape(self):
+        from ana.agent import ToolResult
+        client = RecordingClient([
+            _tool_call_events(),
+            [{"type": "text", "content": "listo"}, {"type": "finish"}],
+        ])
+
+        reg = ToolRegistry()
+        reg.register(Tool(name="screenshot", description="cap",
+                          parameters={"type": "object"},
+                          fn=lambda a: ToolResult(text="hola")))
+        history, _ = self._run(client, reg)
+        second = client.calls[1]
+        assert second["model"] == "m-local"
+        assert not any(m.get("role") == "user" and m.get("images")
+                       for m in second["messages"])
+        assert history[-1]["content"] == "listo"
+
+    def test_missing_vision_params_keeps_same_model(self):
+        client = RecordingClient([
+            _tool_call_events(),
+            [{"type": "text", "content": "sin vision"},
+             {"type": "finish"}],
+        ])
+        reg = ToolRegistry()
+        photo = {"media_type": "image/png", "data": "QUJD"}
+        from ana.agent import ToolResult
+        reg.register(Tool(name="screenshot", description="cap",
+                          parameters={"type": "object"},
+                          fn=lambda a: ToolResult(text="ok", image=photo)))
+        emitted: list = []
+        history = run_agent(
+            client, [{"role": "user", "content": "hola"}],
+            model="m-local",
+            registry=reg, emit=emitted.append)
+        assert client.calls[1]["model"] == "m-local"
+        assert any(m.get("role") == "user" and m.get("images")
+                   for m in client.calls[1]["messages"])
+        assert history[-1]["content"] == "sin vision"
