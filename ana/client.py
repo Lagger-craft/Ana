@@ -136,14 +136,29 @@ class ProviderClient:
         ONLY for cloud-channel screen turns screened by
         ``[screen].cloud_apps`` — user /img attachments and every other
         turn keep the blanket refusal.
+
+        L19 privacy backstop: even WITH the allowance, images spread
+        over more than one message are images carried from earlier
+        history (the current turn puts all of its images in ONE user
+        message) — those are refused instead of re-sent, so the
+        allowance can only ever cover this turn's own capture. The
+        interactive routes already fall back to the local route before
+        reaching this point (``ana.cli.screen_route``); this check makes
+        the guarantee structural, and history is never rewritten.
         """
-        if any("images" in m for m in messages) and not is_local_url(
-                self.base_url) and not (allow_cloud_images
-                                        or self.allow_cloud_images):
-            raise ProviderError(
-                "image payloads are only sent to local (loopback) "
-                f"providers; {self.base_url} is not local — "
-                "refusing to send images")
+        image_msgs = [m for m in messages if "images" in m]
+        if image_msgs and not is_local_url(self.base_url):
+            if not (allow_cloud_images or self.allow_cloud_images):
+                raise ProviderError(
+                    "image payloads are only sent to local (loopback) "
+                    f"providers; {self.base_url} is not local — "
+                    "refusing to send images")
+            if len(image_msgs) > 1:
+                raise ProviderError(
+                    "the cloud image allowance covers only this turn's "
+                    f"own capture; {len(image_msgs)} messages carry "
+                    "images from earlier history — "
+                    "refusing to send images")
         if self.api_style == "anthropic":
             url, payload = self._anthropic_request(messages, model, system, tools)
         else:

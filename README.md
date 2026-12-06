@@ -178,7 +178,9 @@ explicitly by you — never automatic (spec
   cloud-eligible, and everything else keeps the local default. One
   message is one request, so a mixed queue (any local capture, or a
   plain `/img` attachment riding along) falls back to the local route
-  for the whole turn.
+  for the whole turn. Likewise, images carried by earlier turns keep
+  the whole session turn on the local route, so a prior capture never
+  rides the cloud allowance.
 - **Provider hygiene (T4/T8):** the client itself refuses image
   payloads to any non-loopback base URL **unless the turn is a
   screened cloud-channel screen turn** — `allow_cloud_images` is passed

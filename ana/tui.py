@@ -480,10 +480,14 @@ class AnaApp(App if _TEXTUAL_INSTALLED else object):
             elif screen_images:
                 # T3/T6: captures ride a stream bound to the routed
                 # provider — local Ollama, or the cloud vision provider
-                # with the T8 image allowance for a cloud-only queue
+                # with the T8 image allowance for a cloud-only queue.
+                # L19: prior-turn images in self.history keep the whole
+                # turn on the local route (the allowance never covers
+                # history captures).
                 from .cli import _cloud_kw, build_stream, screen_route
                 route_provider, _route_model, allow_cloud = screen_route(
-                    self.cfg.screen, screen_images, bool(images))
+                    self.cfg.screen, screen_images, bool(images),
+                    history=self.history)
                 current_stream = lambda: build_stream(  # noqa: E731
                     self.cfg, self.cfg.provider(route_provider),
                     **_cloud_kw(allow_cloud))

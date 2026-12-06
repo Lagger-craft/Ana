@@ -67,7 +67,9 @@ def _cloud_kw(allow_cloud_images: bool) -> dict:
 
 
 def screen_route(screen: ScreenConfig, screen_parts: list[dict],
-                 has_attachments: bool) -> tuple[str, str | None, bool]:
+                 has_attachments: bool,
+                 history: list[dict] | None = None
+                 ) -> tuple[str, str | None, bool]:
     """T6/T8: ``(provider, model, allow_cloud_images)`` for a capture turn.
 
     One request carries the whole message, so the channel aggregates
@@ -77,9 +79,22 @@ def screen_route(screen: ScreenConfig, screen_parts: list[dict],
     Ollama, and user attachments keep the blanket image refusal (they
     never ride the allowance). Entries without a channel default to
     "local" (fail safe).
+
+    L19 privacy fallback: ``history`` is the session history BEFORE
+    this turn's message is appended. If ANY earlier message still
+    carries images — a prior /screen capture or /img attachment,
+    sensitive or not — the WHOLE turn falls back to the local route:
+    the cloud allowance may only ever cover this turn's own capture
+    images, and history is never stripped or rewritten. This also
+    closes the advisory asymmetry without touching matching semantics
+    (sensitive app-id matching stays exact): prior captures can no
+    longer leave through a cloud substring match such as the Xwayland
+    overlap.
     """
     channels = {part.get("channel", "local") for part in screen_parts}
-    if channels == {"cloud"} and not has_attachments:
+    history_has_images = any("images" in m for m in (history or []))
+    if (channels == {"cloud"} and not has_attachments
+            and not history_has_images):
         return screen.cloud_provider, screen.cloud_vision_model, True
     return LOCAL_PROVIDER, None, False
 
@@ -325,9 +340,12 @@ def run_repl(
             # T3/T6: captures ride a stream bound to the routed
             # provider — local → Ollama, cloud-only queue →
             # cfg.screen.cloud_provider with the T8 image allowance
-            # (the injected test stream keeps observing the turn)
+            # (the injected test stream keeps observing the turn).
+            # L19: the current history decides too — any prior-turn
+            # image keeps the whole turn on the local route.
             route_provider, _route_model, allow_cloud = screen_route(
-                cfg.screen, screen_parts, bool(attachments))
+                cfg.screen, screen_parts, bool(attachments),
+                history=history)
             turn_stream = lambda: build_stream(  # noqa: E731
                 cfg, cfg.provider(route_provider),
                 **_cloud_kw(allow_cloud))
@@ -482,14 +500,17 @@ def _do_turn(cfg, provider, models, model, history, line, emit,
     A queue where EVERY entry is cloud-channel (and no plain /img
     attachment rides along) routes to ``screen.cloud_provider`` with
     ``screen.cloud_vision_model`` and passes the explicit T8 image
-    allowance; anything mixed stays local (sensitive priority).
+    allowance; anything mixed stays local (sensitive priority). L19:
+    history carrying images from earlier turns (sensitive or not)
+    also keeps the whole turn local — the allowance never covers
+    prior captures, and history is never rewritten.
     """
     has_images = bool(images)
     has_screen = bool(screen_images)
     allow_cloud = False
     if has_screen:
         provider, model, allow_cloud = screen_route(
-            cfg.screen, screen_images, has_images)
+            cfg.screen, screen_images, has_images, history=history)
     base_len = len(history)
     user_msg = _user_message(line, images)
     if has_screen:

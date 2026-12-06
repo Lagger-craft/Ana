@@ -336,6 +336,24 @@ class TestImageProviderHygiene:
             model="m1"))
         assert events == [{"type": "finish", "finish_reason": "stop"}]
 
+    def test_allowance_never_covers_images_from_earlier_history(self):
+        """L19 privacy backstop: even WITH the cloud allowance on,
+        images spread over MORE than one message are images carried
+        from earlier history — the client refuses them instead of
+        re-sending (history is never stripped or rewritten)."""
+        client = ProviderClient(base_url="http://192.0.2.1:9/v1",
+                                api_style="chat", allow_cloud_images=True)
+        client._open_stream_turn = lambda url, payload: iter([
+            {"type": "finish", "finish_reason": "stop"}])
+        with pytest.raises(ProviderError, match="refusing to send images"):
+            list(client.stream_turn(
+                [{"role": "user", "content": "antes",
+                  "images": [_img(data="UFJJT1I=")]},
+                 {"role": "assistant", "content": "ok"},
+                 {"role": "user", "content": "ahora",
+                  "images": [_img(data="Q1VSUkVOVA==")]}],
+                model="m1"))
+
     def test_local_url_still_needs_no_allowance(self):
         """is_local_url behavior is unchanged: loopback endpoints pass
         the guard with the default allowance (no policy flag needed)."""

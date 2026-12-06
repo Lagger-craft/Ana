@@ -928,3 +928,170 @@ class TestScreenRoute:
         queued = [self._entry("cloud")]
         assert screen_route(self._screen(), queued,
                             has_attachments=True) == ("ollama", None, False)
+
+    def test_history_images_force_the_local_route(self):
+        """L19 privacy fallback: ANY image carried from earlier history
+        (sensitive or not) keeps the WHOLE turn local — the cloud
+        allowance only ever covers this turn's own captures, and
+        history is never stripped or rewritten to make room for it."""
+        from ana.cli import screen_route
+
+        queued = [self._entry("cloud")]
+        history = [{"role": "user", "content": "antes",
+                    "images": [{"media_type": "image/png", "data": "x"}]}]
+        assert screen_route(self._screen(), queued, False,
+                            history=history) == ("ollama", None, False)
+        # text-only history keeps the clean-history cloud behavior
+        assert screen_route(
+            self._screen(), queued, False,
+            history=[{"role": "user", "content": "hola"}]) == (
+            "opencode-go", "hy4-flash-free", True)
+
+
+# --------------------- prior captures never re-sent to the cloud (L19)
+
+
+def _record_requests(monkeypatch):
+    """Capture ``(url, payload JSON)`` of every request a real
+    ProviderClient would send — the network seam is replaced, so no
+    request ever leaves the test (privacy probe for L19)."""
+    seen = []
+
+    def fake_open(self, url, payload):
+        seen.append((url, json.dumps(payload)))
+        return iter([{"type": "text", "content": "ok"},
+                     {"type": "finish", "finish_reason": "stop"}])
+
+    monkeypatch.setattr("ana.client.ProviderClient._open_stream_turn",
+                        fake_open)
+    return seen
+
+
+PNG_SENSITIVE = b"\x89PNG\r\n\x1a\nprior-sensitive-capture"
+PNG_GAME = b"\x89PNG\r\n\x1a\ncurrent-cloud-game-capture"
+
+
+class TestPriorCaptureNeverResentToCloud:
+    """L19 privacy blocker (independent verification of 3554d48): an
+    EARLIER local/sensitive /screen capture must never be re-sent to
+    the cloud provider by a later cloud-channel turn.
+
+    Scenario: turn1 sensitive capture → local URL (its PNG analyzed
+    locally); turn2 cloud-channel capture (cloud_apps match). With
+    turn1's image still in history the whole turn must fall back to
+    the local route (privacy-first), and NO request to a non-local URL
+    may ever carry turn1's PNG base64. History is never stripped or
+    rewritten."""
+
+    @staticmethod
+    def _two_turn_cfg(tmp_path):
+        return _screen_cfg(tmp_path, ["secret.app"], cloud=["minecraft"])
+
+    @staticmethod
+    def _stub_captures(monkeypatch):
+        """turn1 = sensitive window, turn2 = cloud-listed game window;
+        each /screen grabs its own distinct PNG."""
+        from ana.screen import WindowInfo
+
+        windows = iter([WindowInfo("secret.app", "Banco"),
+                        WindowInfo("Minecraft*", "t")])
+        monkeypatch.setattr("ana.screen.identify_focused_window",
+                            lambda run=None: next(windows))
+        captures = iter([PNG_SENSITIVE, PNG_GAME])
+        monkeypatch.setattr("ana.screen.grab_screen",
+                            lambda run=None: next(captures))
+
+    @staticmethod
+    def _assert_never_leaked(requests, transcript, cloud_announce):
+        import base64
+
+        from ana.screen import is_local_url
+
+        sensitive = base64.b64encode(PNG_SENSITIVE).decode("ascii")
+        game = base64.b64encode(PNG_GAME).decode("ascii")
+        assert len(requests) == 2, (
+            f"expected one request per turn, got {len(requests)}: "
+            f"{[u for u, _ in requests]}")
+        # turn2's capture IS cloud-channel (queued for the cloud route)
+        assert cloud_announce in transcript
+        url1, body1 = requests[0]
+        assert is_local_url(url1), f"turn1 sensitive capture: {url1}"
+        assert sensitive in body1  # control: turn1 analyzed locally
+        leaks = [u for u, body in requests
+                 if not is_local_url(u) and sensitive in body]
+        assert not leaks, ("leak=True: prior sensitive capture re-sent "
+                           f"to a non-local provider: {', '.join(leaks)}")
+        # privacy-first fallback: prior-turn images keep turn2 local
+        url2, body2 = requests[1]
+        assert is_local_url(url2), (
+            f"turn2 must fall back to the local route, went to {url2}")
+        assert game in body2  # control: turn2's own capture rode along
+
+    def test_prior_sensitive_capture_never_resent_to_cloud(
+            self, tmp_path, monkeypatch):
+        """REPL plain path (tools off): turn2's cloud-channel turn must
+        not carry turn1's sensitive PNG to a non-local URL."""
+        cfg = self._two_turn_cfg(tmp_path)
+        monkeypatch.setenv("OPENCODE_API_KEY", "sk-test")
+        self._stub_captures(monkeypatch)
+        requests = _record_requests(monkeypatch)
+        out_lines = []
+        run_repl(cfg_path=cfg,
+                 lines=["/screen", "hola", "/screen", "mira", "/exit"],
+                 tools=False, emit=out_lines.append)
+        self._assert_never_leaked(requests, "\n".join(out_lines),
+                                  "captura de juego")
+
+    @pytest.mark.asyncio
+    async def test_tui_prior_capture_never_resent_to_cloud(
+            self, tmp_path, monkeypatch):
+        """TUI twin (AnaApp.run_test) mirroring
+        test_tui_screen_cloud_turn_routes_to_cloud_vision — the
+        verifier reproduced the leak through this path too."""
+        from ana.tui import AnaApp
+
+        cfg = self._two_turn_cfg(tmp_path)
+        monkeypatch.setenv("OPENCODE_API_KEY", "sk-test")
+        self._stub_captures(monkeypatch)
+        requests = _record_requests(monkeypatch)
+        app = AnaApp(cfg, provider_override="ollama",
+                     model_override="qwen3-vl:4b", tools=False)
+        async with app.run_test() as pilot:
+            await pilot.press(*"/screen", "enter")
+            await pilot.press(*"hola", "enter")
+            for _ in range(60):      # the turn runs in a worker thread
+                await pilot.pause()
+                if requests and not app.busy:
+                    break
+            await pilot.press(*"/screen", "enter")
+            await pilot.press(*"mira", "enter")
+            for _ in range(60):
+                await pilot.pause()
+                if len(requests) >= 2 and not app.busy:
+                    break
+        self._assert_never_leaked(requests, app.transcript,
+                                  "captura de juego")
+
+    def test_prior_capture_never_resent_to_cloud_with_tools(
+            self, tmp_path, monkeypatch):
+        """run_agent path (tools=True): the cloud allowance rides the
+        construction-time client flag, which must still never cover
+        images carried from earlier history."""
+        from ana.agent import Tool, ToolRegistry
+
+        cfg = self._two_turn_cfg(tmp_path)
+        monkeypatch.setenv("OPENCODE_API_KEY", "sk-test")
+        self._stub_captures(monkeypatch)
+        requests = _record_requests(monkeypatch)
+        registry = ToolRegistry()
+        registry.register(Tool(
+            name="noop", description="noop",
+            parameters={"type": "object", "properties": {}},
+            fn=lambda args: ""))
+        out_lines = []
+        run_repl(cfg_path=cfg,
+                 lines=["/screen", "hola", "/screen", "mira", "/exit"],
+                 tools=True, registry=registry,
+                 emit=out_lines.append)
+        self._assert_never_leaked(requests, "\n".join(out_lines),
+                                  "captura de juego")
