@@ -53,6 +53,12 @@ class TestParseFocusedWindow:
     def test_uncertain_output_is_uncertain(self, raw):
         assert parse_focused_window(raw) is None
 
+    def test_json_empty_app_id_fails_closed(self):
+        """JSON output with an empty or missing app id is NOT a certain
+        identity → no capture (spec T1 fail-closed)."""
+        assert parse_focused_window('{"app_id": "", "title": "x"}') is None
+        assert parse_focused_window('{"title": "x"}') is None
+
 
 class TestIdentifyFocusedWindow:
     def test_runs_umbriel_focused_window_and_parses(self):

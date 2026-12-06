@@ -644,3 +644,41 @@ class TestTuiScreenCommand:
         app._command("/screen")
         assert app.pending_screen[0]["media_type"] == "image/png"
         assert "kitty" in app.transcript
+
+    @pytest.mark.asyncio
+    async def test_tui_screen_turn_forced_to_local_ollama_vision(
+            self, cfg, monkeypatch):
+        """T3 in the TUI: a queued capture forces the local route —
+        build_stream(cfg.provider("ollama")) + the vision model — even
+        with provider/model overrides active (mirrors the one-shot
+        test's stubbing style)."""
+        from ana.screen import WindowInfo
+        from ana.tui import AnaApp
+
+        monkeypatch.setattr("ana.screen.identify_focused_window",
+                            lambda run=None: WindowInfo("kitty", "T"))
+        monkeypatch.setattr("ana.screen.grab_screen", lambda run=None: PNG)
+        built = []
+
+        def fake_build_stream(cfg_arg, provider):
+            built.append(provider.name)
+
+            def stream(msgs, model, system=None):
+                built.append(model)
+                return iter(["ok"])
+
+            return stream
+
+        monkeypatch.setattr("ana.cli.build_stream", fake_build_stream)
+        app = AnaApp(cfg, provider_override="opencode-go",
+                     model_override="kimi-k3", tools=False)
+        async with app.run_test() as pilot:
+            await pilot.press(*"/screen", "enter")
+            await pilot.press(*"mira", "enter")
+            for _ in range(60):          # the turn runs in a worker thread
+                await pilot.pause()
+                if len(built) >= 2:
+                    break
+        assert built == ["ollama", "qwen3-vl:4b"]
+        assert [m["role"] for m in app.history] == ["user", "assistant"]
+        assert app.history[-1]["content"] == "ok"

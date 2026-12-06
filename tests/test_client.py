@@ -280,6 +280,26 @@ class TestImageProviderHygiene:
             [{"role": "user", "content": "hola"}], model="m1"))
         assert out[0] == {"type": "text", "content": "ok"}
 
+    def test_no_httpx_client_constructed_on_refusal(self, monkeypatch):
+        """The refusal fires before any network machinery exists: even
+        the httpx.Client constructor must never run (both dialects)."""
+        def boom(*args, **kwargs):
+            raise AssertionError("httpx.Client must not be constructed")
+
+        monkeypatch.setattr("ana.client.httpx.Client", boom)
+        chat = ProviderClient(base_url="http://192.0.2.1:9/v1",
+                              api_style="chat")
+        with pytest.raises(ProviderError, match="refusing to send images"):
+            list(chat.stream_turn(
+                [{"role": "user", "content": "x", "images": [_img()]}],
+                model="m1"))
+        anthropic = ProviderClient(base_url="https://api.anthropic.com/v1",
+                                   api_style="anthropic")
+        with pytest.raises(ProviderError, match="refusing to send images"):
+            list(anthropic.stream_turn(
+                [{"role": "user", "content": "x", "images": [_img()]}],
+                model="m1"))
+
 
 class TestReasoningDeltas:
     def test_chat_reasoning_delta_yields_reasoning_event_and_not_text(self):
