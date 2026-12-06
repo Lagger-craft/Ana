@@ -18,8 +18,8 @@ import time
 ANA_TUI_WELCOME = (
     "¡Hola! Soy Ana. Escribime, o con /voice on presioná Enter con el "
     "campo vacío para hablar. Comandos: /help · /model · /provider · "
-    "/img · /voice · /tools · /new. Herramientas disponibles incluyen "
-    "current_time (hora y fecha), system_info y web_search.")
+    "/img · /screen · /voice · /tools · /new. Herramientas disponibles "
+    "incluyen current_time (hora y fecha), system_info y web_search.")
 
 ANA_TUI_HELP = (
     "Comandos:\n"
@@ -29,6 +29,8 @@ ANA_TUI_HELP = (
     "/voice [on|off|status]   voice: empty-Enter = push-to-talk,\n"
     "                   replies spoken (voxtype STT, Kokoro TTS)\n"
     "/img <ruta>        attach an image to the next message\n"
+    "/screen            capture the focused window (Umbriel; analyzed\n"
+    "                   only by the local Ollama vision model)\n"
     "/new               clear this conversation\n"
     "/exit (Ctrl+Q)     leave\n"
     "Tools of note: current_time (hora/fecha), system_info, "
@@ -182,6 +184,7 @@ class AnaApp(App if _TEXTUAL_INSTALLED else object):
         self.max_rounds = max_rounds
         self.history: list[dict] = []
         self.pending_images: list[str] = list(images or [])
+        self.pending_screen: list[dict] = []  # /screen captures (T1)
         self.transcript = ""
 
         self.voice_fx = None   # injected seam (tests) or the live default
@@ -379,6 +382,7 @@ class AnaApp(App if _TEXTUAL_INSTALLED else object):
         if cmd == "new":
             self.history.clear()
             self.pending_images.clear()
+            self.pending_screen.clear()
             self._note("historial limpiado")
             self._refresh_status()
         elif cmd == "model":
@@ -430,6 +434,18 @@ class AnaApp(App if _TEXTUAL_INSTALLED else object):
                     self.pending_images.append(arg)
                     self._note(f"(img añadida: {arg})")
                     self._refresh_status()
+        elif cmd == "screen":
+            if self.cfg is None:
+                self._note("error: config not loaded")
+                return
+            from . import screen as screen_mod
+
+            # T1 gate + T2 policy inside: uncertain window → no capture
+            part = screen_mod.capture_for_context(
+                self.cfg.screen.sensitive_apps, self._note)
+            if part is not None:
+                self.pending_screen.append(part)
+                self._refresh_status()
         else:
             self._note(f"unknown command: /{cmd}")
 
@@ -451,10 +467,18 @@ class AnaApp(App if _TEXTUAL_INSTALLED else object):
             _dbg("turn starts: %r", line)
             images = list(self.pending_images)
             self.pending_images.clear()
+            screen_images = list(self.pending_screen)
+            self.pending_screen.clear()
             current_stream = None
             if self.stream is not None:
                 # the plain stream closure mirror: current_stream() -> fn
                 current_stream = lambda: self.stream  # noqa: E731
+            elif screen_images:
+                # T3: captures ride a stream bound to the LOCAL provider
+                from .cli import build_stream
+                from .screen import LOCAL_PROVIDER
+                current_stream = lambda: build_stream(  # noqa: E731
+                    self.cfg, self.cfg.provider(LOCAL_PROVIDER))
             waifu_send({"type": "state", "state": "talk"})
             try:
                 state = _do_turn(
@@ -462,7 +486,7 @@ class AnaApp(App if _TEXTUAL_INSTALLED else object):
                     self.model_override, self.history, line,
                     self.emit_threaded, current_stream, self.tools_on,
                     self.registry, self.client_fx, self.max_rounds,
-                    images=images)
+                    images=images, screen_images=screen_images)
                 reply = (self.history[-1]["content"]
                          if (self.history
                              and self.history[-1]["role"] == "assistant")

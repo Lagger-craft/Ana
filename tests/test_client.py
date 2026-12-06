@@ -249,6 +249,38 @@ class TestMultimodalImages:
             "type": "base64", "media_type": "image/jpeg", "data": "WFla"}
 
 
+class TestImageProviderHygiene:
+    """T4: image payloads are only ever sent to loopback providers;
+    a non-local endpoint must refuse them before any network I/O."""
+
+    def test_chat_images_refused_for_non_local_provider(self):
+        client = ProviderClient(base_url="http://192.0.2.1:9/v1",
+                                api_style="chat", api_key="sk")
+        with pytest.raises(ProviderError, match="refusing to send images"):
+            list(client.stream_chat(
+                [{"role": "user", "content": "x", "images": [_img()]}],
+                model="m1"))
+
+    def test_anthropic_images_refused_for_non_local_provider(self):
+        client = ProviderClient(base_url="https://api.anthropic.com/v1",
+                                api_style="anthropic", api_key="ak")
+        with pytest.raises(ProviderError, match="refusing to send images"):
+            list(client.stream_turn(
+                [{"role": "user", "content": "x", "images": [_img()]}],
+                model="m1"))
+
+    def test_refusal_is_scoped_to_images_not_text(self):
+        """OpenCode Go stays usable for TEXT (S4): only images are gated."""
+        client = ProviderClient(base_url="http://192.0.2.1:9/v1",
+                                api_style="chat")
+        client._open_stream_turn = lambda url, payload: iter([
+            {"type": "text", "content": "ok"},
+            {"type": "finish", "finish_reason": "stop"}])
+        out = list(client.stream_turn(
+            [{"role": "user", "content": "hola"}], model="m1"))
+        assert out[0] == {"type": "text", "content": "ok"}
+
+
 class TestReasoningDeltas:
     def test_chat_reasoning_delta_yields_reasoning_event_and_not_text(self):
         body = _sse_chunks(

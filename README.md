@@ -51,7 +51,9 @@ The OpenCode Go models are served by API family on the same key:
 Config keys: `default_provider`, `system_prompt`, and one
 `[providers.NAME]` table per provider with `base_url`, `api_style`
 (`chat` for OpenAI-compatible endpoints, `anthropic` for the Messages
-API), `api_key_env`, `default_model`.
+API), `api_key_env`, `default_model`. The optional `[screen]` table
+carries the screen-context policy (see
+[Screen context](#screen-context-umbriel-stage-1)).
 
 To let Ana search the web, also export `TAVILY_API_KEY`
 (free tier: https://tavily.com).
@@ -65,13 +67,15 @@ To let Ana search the web, also export `TAVILY_API_KEY`
 .venv/bin/ana chat               # same as bare `ana`
 .venv/bin/ana -m "busca que hay de nuevo en hyprland"  # may search with TAVILY_API_KEY
 .venv/bin/ana -m "info del sistema"                    # picks system_info tool
+.venv/bin/ana --screen -m "¿qué se ve en mi pantalla?"  # capture → local vision only
 .venv/bin/ana init               # (re)create the starter config
 .venv/bin/ana talk               # headless voice hotkey round (see Voice)
 ```
 
 REPL commands: `/exit`, `/new` (clear history), `/model [name]`,
 `/provider [name]`, `/tools [on|off|list]`, `/voice [on|off|status]`,
-`/img <ruta>` (queue images for the next message).
+`/img <ruta>` (queue images for the next message), `/screen` (queue a
+local-only screen capture — see [Screen context](#screen-context-umbriel-stage-1)).
 
 ### TUI (Phase 4)
 
@@ -87,7 +91,7 @@ REPL — the TUI is a frontend, not a fork.
 - Chat panel streams the same reply texts; the status bar shows model,
   provider, tools state and the pending-image count.
 - Commands: `/model [name]`, `/provider [name]`, `/new`, `/img <ruta>`,
-  `/voice [on|off|status]`, `/exit` (Ctrl+Q also quits). Voice is on by
+  `/screen`, `/voice [on|off|status]`, `/exit` (Ctrl+Q also quits). Voice is on by
   default: an empty Enter is push-to-talk, and `--stt`/`--tts` select
   the backends exactly like in the REPL.
 - Headless-safe tests run through Textual's pilot (`tests/test_tui.py`).
@@ -132,6 +136,49 @@ Built-ins include `current_time` (the model never guesses the time —
 it calls the tool), `system_info`, `web_search` (Tavily key) and Ana's
 own memory tools `memory_save` / `memory_search` (Engram — see
 [Memory (Engram)](#memory-engram)).
+
+### Screen context (Umbriel, stage 1)
+
+Punctual screen context for the **Umbriel** compositor, started
+explicitly by you — never automatic (spec
+`odd/tasks/umbriel-screen-context.md`, T1-T5):
+
+```sh
+.venv/bin/ana --screen -m "¿qué se ve en mi pantalla?"   # one-shot
+# REPL or TUI: type /screen to queue a capture for your next message
+```
+
+- **Capture gate (T1):** Ana first runs `umbriel focused-window`; the
+  capture happens only when the focused window and its app id are
+  identified with certainty. Unknown, unparseable or absent → no
+  capture, a clear message, and **no image bytes are ever produced**.
+- **Pre-capture policy (T2):** the `[screen].sensitive_apps` list is
+  checked **before** `grim` runs; a confidently identified sensitive
+  app is announced as local-only first, then captured.
+- **Local-only routing (T3):** screen captures are always analyzed by
+  the local Ollama `vision_model` (`qwen3-vl:4b`) — the provider is
+  pinned to `ollama` for that turn and `--provider` / `--model` /
+  `/model` overrides are bypassed. A sensitive-app capture never
+  reaches OpenCode or any other non-local provider.
+- **Provider hygiene (T4):** the client itself refuses image payloads
+  to any non-loopback base URL, so no image can leave the machine even
+  by misconfiguration. OpenCode Go stays **text-only**; its key is read
+  from the `OPENCODE_API_KEY` environment variable and never lives in
+  the repository.
+
+Config example (`~/.config/ana/config.toml`) — the list ships empty on
+purpose; add the app ids **you** consider sensitive:
+
+```toml
+[screen]
+sensitive_apps = []
+```
+
+**Privacy notes:** captures are analyzed by the local vision model only
+(no cloud provider ever receives a screen image); refused windows leave
+no bytes behind. Needs `grim` and a running Umbriel session
+(`umbriel focused-window`); outside Umbriel the gate just refuses with
+a clear message.
 
 ### Local examples (no cloud)
 

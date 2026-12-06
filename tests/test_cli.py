@@ -462,3 +462,185 @@ class TestSystemPromptMemoryRule:
         monkeypatch.setattr(memory, "session_context", lambda: "CTX-FAKE")
         prompt = _system_prompt(load_config(cfg))
         assert self.RULE in prompt
+
+
+# ------------------------------------- screen context (umbriel, T1-T3)
+
+
+def _screen_cfg(tmp_path, apps):
+    """Template config with its shipped [screen] list set to `apps`."""
+    path = tmp_path / "screen-config.toml"
+    write_template(path)
+    path.write_text(path.read_text().replace(
+        "sensitive_apps = []", "sensitive_apps = " + json.dumps(apps)))
+    return path
+
+
+PNG = b"\x89PNG\r\n\x1a\nfake"
+
+
+class TestScreenReplCommand:
+    """T1: /screen is explicit; an uncertain window means NO capture and
+    no image bytes ever reach the message queue or the provider."""
+
+    def test_uncertain_window_refuses_and_never_captures(self, cfg,
+                                                         monkeypatch):
+        monkeypatch.setattr("ana.screen.identify_focused_window",
+                            lambda run=None: None)
+        monkeypatch.setattr("ana.screen.grab_screen",
+                            lambda run=None: pytest.fail("grim must not run"))
+        turns, out_lines = [], []
+
+        def stream(msgs, model, system=None):
+            turns.append([dict(m) for m in msgs])
+            return iter(["ok"])
+
+        run_repl(cfg_path=cfg, lines=["/screen", "hola", "/exit"],
+                 stream=stream, emit=out_lines.append)
+        assert "identificar con certeza" in "\n".join(out_lines)
+        assert len(turns) == 1                      # only the typed turn
+        assert all("images" not in m for m in turns[0])
+
+    def test_capture_is_never_triggered_by_a_plain_turn(self, cfg,
+                                                        monkeypatch):
+        monkeypatch.setattr(
+            "ana.screen.identify_focused_window",
+            lambda run=None: pytest.fail("capture must be user-initiated"))
+        history = run_repl(cfg_path=cfg, lines=["hola", "/exit"],
+                           stream=lambda *a, **k: iter(["ok"]))
+        assert [m["role"] for m in history] == ["user", "assistant"]
+
+    def test_sensitive_app_announced_before_grim_runs(self, tmp_path,
+                                                      monkeypatch):
+        """T2: the [screen].sensitive_apps check runs BEFORE grim, and a
+        confidently identified sensitive app is announced local-only."""
+        from ana.screen import WindowInfo
+
+        cfg = _screen_cfg(tmp_path, ["secret.app"])
+        monkeypatch.setattr("ana.screen.identify_focused_window",
+                            lambda run=None: WindowInfo("secret.app", "Banco"))
+        out_lines = []
+
+        def fake_grab(run=None):
+            out_lines.append("grim-ran")
+            return PNG
+
+        monkeypatch.setattr("ana.screen.grab_screen", fake_grab)
+        run_repl(cfg_path=cfg, lines=["/screen", "/exit"],
+                 stream=lambda *a, **k: iter(["ok"]),
+                 emit=out_lines.append)
+        joined = "\n".join(out_lines)
+        assert "secret.app" in joined and "SOLO local" in joined
+        assert out_lines.index("grim-ran") > next(
+            i for i, line in enumerate(out_lines) if "SOLO local" in line)
+
+    def test_screen_turn_forced_to_local_ollama_vision(self, tmp_path,
+                                                       monkeypatch):
+        """T3: provider pinned to ollama + its vision_model, bypassing
+        the session provider and any per-turn --model override."""
+        from ana.screen import WindowInfo
+
+        cfg = _screen_cfg(tmp_path, [])
+        monkeypatch.setattr("ana.screen.identify_focused_window",
+                            lambda run=None: WindowInfo("kitty", "T"))
+        monkeypatch.setattr("ana.screen.grab_screen",
+                            lambda run=None: PNG)
+        built = []
+
+        def fake_build_stream(cfg_arg, provider):
+            built.append(provider.name)
+
+            def stream(msgs, model, system=None):
+                built.append(model)
+                return iter(["ok"])
+
+            return stream
+
+        monkeypatch.setattr("ana.cli.build_stream", fake_build_stream)
+        history = run_repl(
+            cfg_path=cfg, lines=["/screen", "mira", "/exit"],
+            provider_override="opencode-go", model_override="kimi-k3")
+        assert built == ["ollama", "qwen3-vl:4b"]
+        user = [m for m in history if m["role"] == "user"][-1]
+        assert user["images"][0]["media_type"] == "image/png"
+        import base64
+        assert base64.b64decode(user["images"][0]["data"]).startswith(b"\x89PNG")
+
+
+class TestOneShotScreen:
+    def test_screen_flag_requires_message(self, cfg, capsys):
+        rc = main(["--config", str(cfg), "--screen"])
+        assert rc == 1
+        assert "-m" in capsys.readouterr().err
+
+    def test_uncertain_window_refuses_without_capturing_or_sending(
+            self, cfg, monkeypatch, capsys):
+        monkeypatch.setattr("ana.screen.identify_focused_window",
+                            lambda run=None: None)
+        monkeypatch.setattr("ana.screen.grab_screen",
+                            lambda run=None: pytest.fail("no capture"))
+        monkeypatch.setattr("ana.cli.build_stream",
+                            lambda *a, **k: pytest.fail("nothing may be sent"))
+        rc = main(["--config", str(cfg), "--screen", "-m", "hola"])
+        assert rc == 1
+        assert "identificar con certeza" in capsys.readouterr().err
+
+    def test_capture_forces_local_ollama_route(self, tmp_path, monkeypatch,
+                                               capsys):
+        from ana.screen import WindowInfo
+
+        cfg = _screen_cfg(tmp_path, ["secret.app"])
+        monkeypatch.setattr("ana.screen.identify_focused_window",
+                            lambda run=None: WindowInfo("secret.app", "Banco"))
+        monkeypatch.setattr("ana.screen.grab_screen", lambda run=None: PNG)
+        built = []
+
+        def fake_build_stream(cfg_arg, provider):
+            built.append(provider.name)
+
+            def stream(msgs, model, system=None):
+                built.append((model, msgs))
+                return iter(["ok"])
+
+            return stream
+
+        monkeypatch.setattr("ana.cli.build_stream", fake_build_stream)
+        rc = main(["--config", str(cfg), "--screen", "-m", "¿qué hay?",
+                   "--provider", "opencode-go", "--model", "kimi-k3",
+                   "--no-tools"])
+        assert rc == 0
+        assert built[0] == "ollama"
+        model, msgs = built[1]
+        assert model == "qwen3-vl:4b"        # overrides bypassed
+        assert msgs[0]["images"][0]["media_type"] == "image/png"
+        assert "SOLO local" in capsys.readouterr().err
+
+
+class TestTuiScreenCommand:
+    def test_tui_screen_refusal_notes_and_never_captures(self, cfg,
+                                                         monkeypatch):
+        from ana.config import load_config
+        from ana.tui import AnaApp
+
+        monkeypatch.setattr("ana.screen.identify_focused_window",
+                            lambda run=None: None)
+        monkeypatch.setattr("ana.screen.grab_screen",
+                            lambda run=None: pytest.fail("no capture"))
+        app = AnaApp(str(cfg))
+        app.cfg = load_config(cfg)
+        app._command("/screen")
+        assert "identificar con certeza" in app.transcript
+
+    def test_tui_screen_queues_capture_part(self, cfg, monkeypatch):
+        from ana.config import load_config
+        from ana.screen import WindowInfo
+        from ana.tui import AnaApp
+
+        monkeypatch.setattr("ana.screen.identify_focused_window",
+                            lambda run=None: WindowInfo("kitty", "T"))
+        monkeypatch.setattr("ana.screen.grab_screen", lambda run=None: PNG)
+        app = AnaApp(str(cfg))
+        app.cfg = load_config(cfg)
+        app._command("/screen")
+        assert app.pending_screen[0]["media_type"] == "image/png"
+        assert "kitty" in app.transcript

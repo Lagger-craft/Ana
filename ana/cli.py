@@ -26,6 +26,7 @@ from . import memory
 from .agent import AgentError, ToolRegistry, run_agent
 from .client import ProviderClient, ProviderError
 from .config import Config, ConfigError, Provider, load_config, write_template, default_config_path
+from .screen import LOCAL_PROVIDER
 from .tools import build_default_tools
 from .voice import VoiceError
 from .voice.stt import (default_max_seconds, mic_label, min_peak_db,
@@ -35,7 +36,7 @@ StreamFn = Callable[..., Iterator[str]]
 
 COMMAND_HELP = (
     "commands: /exit, /new, /model [name], /provider [name], "
-    "/tools [on|off|list], /voice [on|off|status]")
+    "/tools [on|off|list], /voice [on|off|status], /screen")
 
 
 def build_stream(cfg: Config, provider: Provider) -> StreamFn:
@@ -116,6 +117,7 @@ def run_repl(
     vfx = (voice_fx if voice_fx is not None
            else _DefaultVoice(stt, tts))
     pending_images: list[str] = list(images or [])
+    pending_screen: list[dict] = []  # /screen captures (T1: explicit only)
 
     def press(timeout: float | None = None) -> bool:
         """Push-to-talk click seam: block until Enter (or up to timeout).
@@ -211,6 +213,16 @@ def run_repl(
                         pending_images.append(arg)
                         emit(f"(img añadida: {arg})")
                 continue
+            elif cmd == "screen":
+                from . import screen as screen_mod
+
+                # T1 gate + T2 policy inside: uncertain window → no
+                # capture; the sensitive-app note precedes grim.
+                part = screen_mod.capture_for_context(
+                    cfg.screen.sensitive_apps, emit)
+                if part is not None:
+                    pending_screen.append(part)
+                continue
             elif cmd == "model":
                 if arg:
                     model = arg
@@ -269,6 +281,14 @@ def run_repl(
         # regular chat turn: pending images ride this message once
         attachments = list(pending_images)
         pending_images.clear()
+        screen_parts = list(pending_screen)
+        pending_screen.clear()
+        turn_stream = current_stream
+        if screen_parts and not injected:
+            # T3: captures ride a stream bound to the LOCAL provider
+            # (the injected test stream keeps observing the turn)
+            turn_stream = lambda: build_stream(  # noqa: E731
+                cfg, cfg.provider(LOCAL_PROVIDER))
         # S15b: the REPL drives the overlay like the TUI does — the
         # avatar stays in `talk` for the WHOLE turn (streaming, tools
         # and, with voice, the speak), the subtitle gets every NEW
@@ -280,9 +300,10 @@ def run_repl(
         waifu_send({"type": "state", "state": "talk"})
         try:
             turn_state = _do_turn(cfg, provider, models, model, history,
-                                  line, emit, current_stream, tools_on,
+                                  line, emit, turn_stream, tools_on,
                                   active_registry, client_fx, max_rounds,
-                                  images=attachments)
+                                  images=attachments,
+                                  screen_images=screen_parts)
             if turn_state == "tools-unavailable":
                 tools_on = False  # stay off for the rest of the session
             if (turn_state in ("ok", "tools-unavailable")
@@ -401,7 +422,7 @@ def _system_prompt(cfg: Config) -> str | None:
 
 def _do_turn(cfg, provider, models, model, history, line, emit,
              current_stream, tools_on, active_registry, client_fx, max_rounds,
-             images=None):
+             images=None, screen_images=None):
     """Execute one chat turn with tools (or a plain stream fallback).
 
     ``client_fx`` (test/adapter object) is the turn-level client for both
@@ -410,12 +431,27 @@ def _do_turn(cfg, provider, models, model, history, line, emit,
     tools for the rest of the session. Any failure rolls the whole
     user turn out of history. ``images`` (pending attachments) ride on
     this user message once and then leave history untouched.
+
+    ``screen_images`` are pre-encoded /screen capture parts (T3): they
+    pin the turn to the local Ollama route — provider ``ollama`` and its
+    ``vision_model`` — bypassing the session provider and any per-turn
+    model override, so a sensitive capture can never leave locally.
     """
     has_images = bool(images)
+    has_screen = bool(screen_images)
+    if has_screen:
+        provider = LOCAL_PROVIDER
+        model = None
     base_len = len(history)
-    history.append(_user_message(line, images))
+    user_msg = _user_message(line, images)
+    if has_screen:
+        user_msg = {"role": "user", "content": line,
+                    "images": list(user_msg.get("images", []))
+                    + list(screen_images)}
+    history.append(user_msg)
     active_model = _model_for_turn(
-        cfg.provider(provider), model, has_images=has_images,
+        cfg.provider(provider), model,
+        has_images=has_images or has_screen,
         fallback=(None if model is not None
                   else _default_model(cfg, provider, models)) or "")
     system = _system_prompt(cfg)
@@ -435,8 +471,9 @@ def _do_turn(cfg, provider, models, model, history, line, emit,
         msg = str(exc)
         if used_tools and "HTTP 4" in msg:
             # the rejection applies to the tools payload; go plain once
+            # (the retry keeps the user turn, attachments included)
             del history[base_len:]
-            history.append({"role": "user", "content": line})
+            history.append(user_msg)
             try:
                 _plain_stream(history, active_model, system, emit,
                               current_stream, client_fx)
@@ -646,6 +683,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--image", "-i", action="append", metavar="RUTA",
                         help="image to attach to -m (png/jpg/webp/gif); "
                              "the provider's vision_model is used for it")
+    parser.add_argument("--screen", action="store_true",
+                        help="capture the focused window (Umbriel + grim) "
+                             "and attach it to -m; analyzed ONLY by the "
+                             "local Ollama vision model")
 
     args = parser.parse_args(argv)
 
@@ -658,6 +699,12 @@ def main(argv: list[str] | None = None) -> int:
         print(f"wrote starter config: {path}")
         return 0
 
+    if args.screen and not args.message:
+        print("error: --screen requires -m (it attaches the capture to "
+              "a one-shot message; in the REPL/TUI type /screen)",
+              file=sys.stderr)
+        return 1
+
     cfg_path = args.config
     if cfg_path is None:
         cfg_path = default_config_path()
@@ -666,12 +713,35 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.message:
             cfg = load_config(cfg_path)
-            p = cfg.provider(args.provider)
-            attached = args.image or []
-            user_msg = _user_message(args.message, attached)
-            model = args.model or (
-                p.vision_model if attached and p.vision_model
-                else p.default_model)
+            screen_part = None
+            if args.screen:
+                from . import screen as screen_mod
+
+                # T1 gate + T2 policy: refused → nothing captured,
+                # nothing sent (reason already printed to stderr).
+                screen_part = screen_mod.capture_for_context(
+                    cfg.screen.sensitive_apps,
+                    lambda text: print(text, file=sys.stderr))
+                if screen_part is None:
+                    return 1
+            if screen_part is not None:
+                # T3: forced local route — provider ollama + its
+                # vision_model, --provider/--model bypassed.
+                provider_name = LOCAL_PROVIDER
+                p = cfg.provider(LOCAL_PROVIDER)
+                model = p.vision_model or p.default_model
+                attached = args.image or []
+                user_msg = {"role": "user", "content": args.message,
+                            "images": [_encode_image(a) for a in attached]
+                            + [screen_part]}
+            else:
+                provider_name = args.provider
+                p = cfg.provider(args.provider)
+                attached = args.image or []
+                user_msg = _user_message(args.message, attached)
+                model = args.model or (
+                    p.vision_model if attached and p.vision_model
+                    else p.default_model)
             try:
                 if args.no_tools:
                     stream = build_stream(cfg, p)
@@ -681,7 +751,7 @@ def main(argv: list[str] | None = None) -> int:
                     print()
                 else:
                     run_agent(
-                        _turn_client(cfg, args.provider),
+                        _turn_client(cfg, provider_name),
                         [user_msg],
                         model, _default_registry(),
                         emit=lambda t: print(t, end="", flush=True),

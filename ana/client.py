@@ -15,6 +15,8 @@ from collections.abc import Iterator
 
 import httpx
 
+from .screen import is_local_url
+
 DEFAULT_ANTHROPIC_VERSION = "2023-06-01"
 
 
@@ -117,7 +119,18 @@ class ProviderClient:
         system: str | None = None,
         tools: list[dict] | None = None,
     ) -> Iterator[dict]:
-        """Yield structured turn events (see tests/test_client_tools.py)."""
+        """Yield structured turn events (see tests/test_client_tools.py).
+
+        Provider hygiene (spec T4): image parts only ever go to
+        loopback/local providers — a non-local endpoint refuses them
+        before any network I/O.
+        """
+        if any("images" in m for m in messages) and not is_local_url(
+                self.base_url):
+            raise ProviderError(
+                "image payloads are only sent to local (loopback) "
+                f"providers; {self.base_url} is not local — "
+                "refusing to send images")
         if self.api_style == "anthropic":
             url, payload = self._anthropic_request(messages, model, system, tools)
         else:
