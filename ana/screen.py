@@ -8,6 +8,12 @@ or absent → no capture and no image bytes); the ``[screen].sensitive_apps``
 check runs BEFORE grim; the capture is analyzed by the local Ollama
 vision model only (spec T1-T4).
 
+This leaf module also hosts the shared vision-image resize seam
+(ffprobe/ffmpeg helpers): the capture path downscales grim's
+full-desktop PNG to ``$ANA_IMAGE_MAX_PX`` before base64, and the
+``/img`` pipeline (``ana.cli._encode_image``) reuses the same seam —
+leaf module, so the dependency stays acyclic (cli → screen).
+
 Pure policy plus thin subprocess seams — tests inject ``run=`` or stub
 the CLIs, never a real compositor, grim or Ollama.
 """
@@ -18,8 +24,10 @@ import base64
 import json
 import os
 import subprocess
+import tempfile
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from pathlib import Path
 from urllib.parse import urlsplit
 
 #: Provider that MUST analyze screen captures (spec T3, local-only).
@@ -163,6 +171,101 @@ def image_part(data: bytes) -> dict:
             "data": base64.b64encode(data).decode("ascii")}
 
 
+# ---------------------------------------------------------------------
+# Shared vision-image resize seam (used by the capture path below and
+# by ana.cli._encode_image for the /img pipeline).
+
+
+def _probe_run(cmd, **kw):
+    """Subprocess seam for ffprobe/ffmpeg (tests monkeypatch this)."""
+    proc = subprocess.run(cmd, capture_output=True, text=True, **kw)
+    return proc
+
+
+def _image_max_px() -> int:
+    """Resize threshold: $ANA_IMAGE_MAX_PX or 1024; 0 disables."""
+    raw = os.environ.get("ANA_IMAGE_MAX_PX", "").strip()
+    try:
+        return int(raw) if raw else 1024
+    except ValueError:
+        return 1024
+
+
+def _probe_image_size(path: Path):
+    """(width, height) from ffprobe; None when ffprobe can't tell."""
+    try:
+        proc = _probe_run(["ffprobe", "-v", "error", "-show_streams",
+                           "-of", "json", str(path)])
+    except OSError:
+        return None
+    try:
+        stream = json.loads(proc.stdout)["streams"][0]
+        return int(stream["width"]), int(stream["height"])
+    except (json.JSONDecodeError, KeyError, IndexError, TypeError):
+        return None
+
+
+def _shrink_image(path: Path, max_px: int) -> bytes | None:
+    """Resized bytes (same format) when ffmpeg can build them."""
+    try:
+        with tempfile.NamedTemporaryFile(suffix=path.suffix or ".png",
+                                         delete=False) as out:
+            out_path = out.name
+        proc = _probe_run([
+            "ffmpeg", "-y", "-v", "error", "-i", str(path),
+            "-vf", (f"scale='min({max_px},iw)':'min({max_px},ih)':"
+                    "force_original_aspect_ratio=decrease"),
+            out_path,
+        ])
+        if Path(out_path).exists():
+            data = Path(out_path).read_bytes()
+            Path(out_path).unlink(missing_ok=True)
+            if proc.returncode == 0 and data:
+                return data
+        Path(out_path).unlink(missing_ok=True)
+    except OSError:
+        pass
+    return None
+
+
+def downscale_capture(data: bytes) -> bytes:
+    """Capture bytes shrunk to $ANA_IMAGE_MAX_PX, else the raw bytes.
+
+    grim's full-desktop PNG is ~3.7 MB: unshrunk it failed the live
+    ``--screen`` turn with Ollama ``HTTP 400: request (4208 tokens)
+    exceeds the available context size (4096 tokens)`` and, when it
+    did fit, blew the ``vision_max_tokens`` budget (``finish_reason:
+    length``, empty answer) — the same reason the /img pipeline
+    downscales (README: a 4K screenshot burns quadruple prompt tokens).
+
+    Fail-soft by design: ``ANA_IMAGE_MAX_PX=0`` disables the resize and
+    ANY probe/ffmpeg failure returns the raw capture — a permitted
+    capture is never refused or lost because downscaling failed. The
+    result stays a PNG (ffmpeg writes to a ``.png`` output)."""
+    limit = _image_max_px()
+    if limit <= 0 or not data:
+        return data
+    tmp: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as fh:
+            fh.write(data)
+            tmp = Path(fh.name)
+        size = _probe_image_size(tmp)
+        if size and (size[0] > limit or size[1] > limit):
+            smaller = _shrink_image(tmp, limit)
+            if smaller and smaller.startswith(b"\x89PNG"):
+                return smaller
+        return data
+    except OSError:
+        return data
+    finally:
+        if tmp is not None:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
 def capture_for_context(sensitive_apps: Iterable[str],
                         announce: Callable[[str], None]) -> dict | None:
     """T1+T2 gate shared by the REPL, the TUI and one-shot mode.
@@ -171,7 +274,9 @@ def capture_for_context(sensitive_apps: Iterable[str],
     part, or None — in which case NO image bytes were produced (unknown
     window or grim failure) and ``announce`` already got the reason. A
     confidently identified sensitive app is announced as local-only
-    BEFORE grim runs (spec T2).
+    BEFORE grim runs (spec T2). After a permitted grab the bytes are
+    downscaled to $ANA_IMAGE_MAX_PX before base64 (fail-soft, see
+    :func:`downscale_capture`).
     """
     window = identify_focused_window()
     decision = decide_capture(window, sensitive_apps)
@@ -184,6 +289,7 @@ def capture_for_context(sensitive_apps: Iterable[str],
     if data is None:
         announce(GRAB_FAILED_MSG)
         return None
+    data = downscale_capture(data)
     announce(f"(captura de pantalla en cola: {window.app_id} — "
              "análisis solo local con Ollama)")
     return image_part(data)

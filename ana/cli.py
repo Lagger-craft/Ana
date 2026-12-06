@@ -13,10 +13,9 @@ from __future__ import annotations
 
 import argparse
 import base64
-import json
 import mimetypes
 import os
-import subprocess
+import subprocess  # tests patch the shared ffmpeg seam via cli.subprocess
 import sys
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -26,7 +25,11 @@ from . import memory
 from .agent import AgentError, ToolRegistry, run_agent
 from .client import ProviderClient, ProviderError
 from .config import Config, ConfigError, Provider, load_config, write_template, default_config_path
-from .screen import LOCAL_PROVIDER
+# screen is the leaf module: it hosts the shared ffprobe/ffmpeg resize
+# seam (used by _encode_image and by the screen capture path). The
+# dependency must stay cli → screen, never the reverse.
+from .screen import (LOCAL_PROVIDER, _image_max_px, _probe_image_size,
+                     _shrink_image)
 from .tools import build_default_tools
 from .voice import VoiceError
 from .voice.stt import (default_max_seconds, mic_label, min_peak_db,
@@ -520,50 +523,6 @@ def _default_registry() -> ToolRegistry:
     return build_default_tools()
 
 
-def _probe_image_size(path: Path):
-    """(width, height) from ffprobe; None when ffprobe can't tell."""
-    try:
-        proc = _probe_run(["ffprobe", "-v", "error", "-show_streams",
-                           "-of", "json", str(path)])
-    except OSError:
-        return None
-    try:
-        stream = json.loads(proc.stdout)["streams"][0]
-        return int(stream["width"]), int(stream["height"])
-    except (json.JSONDecodeError, KeyError, IndexError, TypeError):
-        return None
-
-
-def _shrink_image(path: Path, max_px: int) -> bytes | None:
-    """Resized bytes (same format) when ffmpeg can build them."""
-    try:
-        import tempfile
-        with tempfile.NamedTemporaryFile(suffix=path.suffix or ".png",
-                                         delete=False) as out:
-            out_path = out.name
-        proc = _probe_run([
-            "ffmpeg", "-y", "-v", "error", "-i", str(path),
-            "-vf", (f"scale='min({max_px},iw)':'min({max_px},ih)':"
-                    "force_original_aspect_ratio=decrease"),
-            out_path,
-        ])
-        if Path(out_path).exists():
-            data = Path(out_path).read_bytes()
-            Path(out_path).unlink(missing_ok=True)
-            if proc.returncode == 0 and data:
-                return data
-        Path(out_path).unlink(missing_ok=True)
-    except OSError:
-        pass
-    return None
-
-
-def _probe_run(cmd, **kw):
-    """Subprocess seam for ffprobe/ffmpeg (tests monkeypatch this)."""
-    proc = subprocess.run(cmd, capture_output=True, text=True, **kw)
-    return proc
-
-
 def _encode_image(file_path: str | Path) -> dict:
     """File path -> {media_type, data(base64)} for a message image.
 
@@ -591,15 +550,6 @@ def _encode_image(file_path: str | Path) -> dict:
             data = _shrink_image(path, limit) or data
     return {"media_type": mime, "data": base64.b64encode(data).decode(
         "ascii")}
-
-
-def _image_max_px() -> int:
-    """Resize threshold: $ANA_IMAGE_MAX_PX or 1024; 0 disables."""
-    raw = os.environ.get("ANA_IMAGE_MAX_PX", "").strip()
-    try:
-        return int(raw) if raw else 1024
-    except ValueError:
-        return 1024
 
 
 def _user_message(text: str, image_paths) -> dict:

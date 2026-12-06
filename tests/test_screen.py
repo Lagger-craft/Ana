@@ -6,6 +6,7 @@ No real compositor, grim or Ollama: every subprocess seam is injected
 """
 
 import base64
+import struct
 import subprocess
 
 import pytest
@@ -142,6 +143,96 @@ class TestImagePart:
         part = image_part(png)
         assert part["media_type"] == "image/png"
         assert base64.b64decode(part["data"]) == png
+
+
+def _ffmpeg_png(path, lavfi):
+    """Real PNG fixture from an ffmpeg lavfi source (no compositor).
+
+    The live bug needs a genuinely oversized capture: grim's
+    full-desktop PNG is ~3.7 MB, which a fake byte string cannot
+    reproduce. ``noise`` keeps the oversized fixture realistically
+    heavy (~2.8 MB) so the byte-size shrink is deterministic instead
+    of fighting PNG's compressibility of plain testsrc. ffmpeg and
+    ffprobe are present on this machine.
+    """
+    subprocess.run(
+        ["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", lavfi,
+         "-frames:v", "1", str(path)],
+        capture_output=True, check=True, timeout=120)
+    return path.read_bytes()
+
+
+def _big_png(tmp_path):
+    """Oversized (>1024px, multi-MB) capture fixture."""
+    return _ffmpeg_png(
+        tmp_path / "big.png",
+        "testsrc=size=1920x1080:rate=1,noise=alls=10:allf=t+u")
+
+
+def _small_png(tmp_path):
+    """Capture fixture already within $ANA_IMAGE_MAX_PX."""
+    return _ffmpeg_png(tmp_path / "small.png",
+                       "testsrc=size=320x240:rate=1")
+
+
+def _png_size(data):
+    """(width, height) from the PNG IHDR — the test's own
+    ``_probe_image_size`` equivalent, independent of production code."""
+    assert data.startswith(b"\x89PNG\r\n\x1a\n")
+    assert data[12:16] == b"IHDR"
+    return struct.unpack(">II", data[16:24])
+
+
+class TestCaptureDownscale:
+    """The capture path must shrink grim's full-desktop PNG to
+    $ANA_IMAGE_MAX_PX (default 1024) BEFORE base64: a 4K capture failed
+    end-to-end with Ollama ``HTTP 400: request (4208 tokens) exceeds
+    the available context size (4096 tokens)`` and, on a big image, the
+    vision turn returned ``finish_reason: length`` with empty text
+    because thinking ate the ``vision_max_tokens`` budget. Only the
+    umbriel/grim seams are monkeypatched; the ffmpeg probe/shrink
+    machinery runs for real on real oversized fixtures."""
+
+    def _capture(self, monkeypatch, png_bytes):
+        from ana import screen
+
+        monkeypatch.setattr(screen, "identify_focused_window",
+                            lambda *a, **k: WindowInfo("kitty", "Title"))
+        monkeypatch.setattr(screen, "grab_screen",
+                            lambda *a, **k: png_bytes)
+        part = screen.capture_for_context([], lambda m: None)
+        assert part is not None, "a permitted capture must yield a part"
+        assert part["media_type"] == "image/png"
+        return base64.b64decode(part["data"])
+
+    def test_full_size_capture_is_downscaled(self, monkeypatch, tmp_path):
+        big = _big_png(tmp_path)
+        out = self._capture(monkeypatch, big)
+        w, h = _png_size(out)
+        assert w <= 1024 and h <= 1024, f"capture not downscaled: {w}x{h}"
+        assert len(out) < len(big)
+
+    def test_env_zero_disables_downscale(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("ANA_IMAGE_MAX_PX", "0")
+        big = _big_png(tmp_path)
+        assert self._capture(monkeypatch, big) == big
+
+    def test_small_capture_passes_through(self, monkeypatch, tmp_path):
+        small = _small_png(tmp_path)
+        assert self._capture(monkeypatch, small) == small
+
+    @pytest.mark.parametrize("seam", ["_probe_image_size", "_shrink_image"])
+    def test_downscale_failure_falls_back_to_raw_capture(
+            self, monkeypatch, tmp_path, seam):
+        """Probe or ffmpeg failure must NEVER refuse or lose a
+        permitted capture: the raw bytes go out instead (fail-soft)."""
+        from ana import screen
+
+        big = _big_png(tmp_path)
+        fail = (lambda p: None) if seam == "_probe_image_size" \
+            else (lambda p, m: None)
+        monkeypatch.setattr(screen, seam, fail)
+        assert self._capture(monkeypatch, big) == big
 
 
 class TestLocalUrl:
