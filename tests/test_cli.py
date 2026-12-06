@@ -157,13 +157,18 @@ class TestMain:
         assert rc == 1
         assert "OPENAI_API_KEY" in capsys.readouterr().err
 
-    def test_provider_error_exits_one_with_message(self, cfg, capsys):
+    def test_provider_error_exits_one_with_message(self, cfg, capsys,
+                                                   monkeypatch):
         def boom(msgs, model, system=None):
             raise ProviderError("500 'oops' body")
             yield  # pragma: no cover
 
         import ana.cli as cli_module
-        cli_module.build_stream = lambda cfg, provider=None: boom
+        # monkeypatch, not a bare assignment: a leaked global stub would
+        # poison later tests needing the real build_stream (the T6
+        # /img-refusal pin runs after this test in the suite).
+        monkeypatch.setattr(cli_module, "build_stream",
+                            lambda cfg, provider=None: boom)
         rc = main(["--config", str(cfg), "--message", "hi", "--no-tools"])
         assert rc == 1
         assert "oops" in capsys.readouterr().err
@@ -467,12 +472,17 @@ class TestSystemPromptMemoryRule:
 # ------------------------------------- screen context (umbriel, T1-T3)
 
 
-def _screen_cfg(tmp_path, apps):
-    """Template config with its shipped [screen] list set to `apps`."""
+def _screen_cfg(tmp_path, apps, cloud=()):
+    """Template config with its shipped [screen] list set to `apps`
+    (and cloud_apps to `cloud` when given, spec T6)."""
     path = tmp_path / "screen-config.toml"
     write_template(path)
-    path.write_text(path.read_text().replace(
-        "sensitive_apps = []", "sensitive_apps = " + json.dumps(apps)))
+    text = path.read_text().replace(
+        "sensitive_apps = []", "sensitive_apps = " + json.dumps(apps))
+    if cloud:
+        text = text.replace(
+            "cloud_apps = []", "cloud_apps = " + json.dumps(list(cloud)))
+    path.write_text(text)
     return path
 
 
@@ -566,6 +576,92 @@ class TestScreenReplCommand:
         import base64
         assert base64.b64decode(user["images"][0]["data"]).startswith(b"\x89PNG")
 
+    def test_cloud_channel_screen_turn_routes_to_cloud_vision(
+            self, tmp_path, monkeypatch):
+        """T6: a cloud_apps match rides cfg.screen.cloud_provider with
+        cloud_vision_model (session --provider/--model bypassed), the
+        stream carries the T8 image allowance, and the queue is
+        announced with the cloud model."""
+        from ana.screen import WindowInfo
+
+        cfg = _screen_cfg(tmp_path, [], cloud=["minecraft"])
+        monkeypatch.setattr("ana.screen.identify_focused_window",
+                            lambda run=None: WindowInfo("Minecraft*",
+                                                        "Minecraft* 1.21.1"))
+        monkeypatch.setattr("ana.screen.grab_screen", lambda run=None: PNG)
+        built = []
+
+        def fake_build_stream(cfg_arg, provider, allow_cloud_images=False):
+            built.append((provider.name, allow_cloud_images))
+
+            def stream(msgs, model, system=None):
+                built.append(model)
+                return iter(["ok"])
+
+            return stream
+
+        monkeypatch.setattr("ana.cli.build_stream", fake_build_stream)
+        out_lines = []
+        history = run_repl(
+            cfg_path=cfg, lines=["/screen", "mira", "/exit"],
+            provider_override="ollama", model_override="qwen3-vl:4b",
+            emit=out_lines.append)
+        assert built[0] == ("opencode-go", True)   # provider + allowance
+        assert built[1] == "hy4-flash-free"        # overrides bypassed
+        joined = "\n".join(out_lines)
+        assert "captura de juego" in joined
+        assert "hy4-flash-free" in joined
+        user = [m for m in history if m["role"] == "user"][-1]
+        assert user["images"][0]["media_type"] == "image/png"
+
+    def test_sensitive_cloud_overlap_stays_on_the_local_route(
+            self, tmp_path, monkeypatch):
+        """T6: sensitive wins over cloud — even a cloud-listed
+        sensitive app is announced SOLO local, pinned to Ollama and
+        WITHOUT the image allowance."""
+        from ana.screen import WindowInfo
+
+        cfg = _screen_cfg(tmp_path, ["secret.app"], cloud=["secret"])
+        monkeypatch.setattr("ana.screen.identify_focused_window",
+                            lambda run=None: WindowInfo("secret.app", "Banco"))
+        monkeypatch.setattr("ana.screen.grab_screen", lambda run=None: PNG)
+        built = []
+
+        def fake_build_stream(cfg_arg, provider, allow_cloud_images=False):
+            built.append((provider.name, allow_cloud_images))
+
+            def stream(msgs, model, system=None):
+                built.append(model)
+                return iter(["ok"])
+
+            return stream
+
+        monkeypatch.setattr("ana.cli.build_stream", fake_build_stream)
+        out_lines = []
+        run_repl(cfg_path=cfg, lines=["/screen", "mira", "/exit"],
+                 provider_override="opencode-go", model_override="kimi-k3",
+                 emit=out_lines.append)
+        assert built[0] == ("ollama", False)
+        assert built[1] == "qwen3-vl:4b"
+        assert "SOLO local" in "\n".join(out_lines)
+
+    def test_img_attachment_to_opencode_go_still_refused(self, cfg,
+                                                         tmp_path,
+                                                         monkeypatch):
+        """T8: the cloud allowance is for cloud-CHANNEL screen turns
+        only — a plain /img attachment to a non-loopback provider keeps
+        the blanket refusal, before any network I/O."""
+        img = _png(tmp_path)
+        monkeypatch.setenv("OPENCODE_API_KEY", "sk-test")
+        out_lines = []
+        history = run_repl(
+            cfg_path=cfg, lines=[f"/img {img}", "mira", "/exit"],
+            provider_override="opencode-go", tools=False,
+            emit=out_lines.append)
+        assert history == []          # the refused turn never lands
+        assert any("refusing to send images" in line
+                   for line in out_lines)
+
 
 class TestOneShotScreen:
     def test_screen_flag_requires_message(self, cfg, capsys):
@@ -615,6 +711,68 @@ class TestOneShotScreen:
         assert msgs[0]["images"][0]["media_type"] == "image/png"
         assert "SOLO local" in capsys.readouterr().err
 
+    def test_cloud_screen_capture_rides_the_cloud_vision_route(
+            self, tmp_path, monkeypatch, capsys):
+        """T6 one-shot: a cloud-listed capture routes --screen to
+        cfg.screen.cloud_provider + cloud_vision_model with the T8
+        allowance; --provider/--model are bypassed like locally."""
+        from ana.screen import WindowInfo
+
+        cfg = _screen_cfg(tmp_path, [], cloud=["minecraft"])
+        monkeypatch.setattr("ana.screen.identify_focused_window",
+                            lambda run=None: WindowInfo("Minecraft*", "t"))
+        monkeypatch.setattr("ana.screen.grab_screen", lambda run=None: PNG)
+        built = []
+
+        def fake_build_stream(cfg_arg, provider, allow_cloud_images=False):
+            built.append((provider.name, allow_cloud_images))
+
+            def stream(msgs, model, system=None):
+                built.append((model, msgs))
+                return iter(["ok"])
+
+            return stream
+
+        monkeypatch.setattr("ana.cli.build_stream", fake_build_stream)
+        rc = main(["--config", str(cfg), "--screen", "-m", "¿qué hay?",
+                   "--provider", "ollama", "--model", "qwen3-vl:4b",
+                   "--no-tools"])
+        assert rc == 0
+        assert built[0] == ("opencode-go", True)
+        model, msgs = built[1]
+        assert model == "hy4-flash-free"      # overrides bypassed
+        assert msgs[0]["images"][0]["media_type"] == "image/png"
+        err = capsys.readouterr().err
+        assert "captura de juego" in err and "hy4-flash-free" in err
+
+    def test_sensitive_overlap_one_shot_stays_local(self, tmp_path,
+                                                    monkeypatch, capsys):
+        """T6: sensitive∩cloud → local Ollama route, no allowance."""
+        from ana.screen import WindowInfo
+
+        cfg = _screen_cfg(tmp_path, ["secret.app"], cloud=["secret"])
+        monkeypatch.setattr("ana.screen.identify_focused_window",
+                            lambda run=None: WindowInfo("secret.app", "Banco"))
+        monkeypatch.setattr("ana.screen.grab_screen", lambda run=None: PNG)
+        built = []
+
+        def fake_build_stream(cfg_arg, provider, allow_cloud_images=False):
+            built.append((provider.name, allow_cloud_images))
+
+            def stream(msgs, model, system=None):
+                built.append((model, msgs))
+                return iter(["ok"])
+
+            return stream
+
+        monkeypatch.setattr("ana.cli.build_stream", fake_build_stream)
+        rc = main(["--config", str(cfg), "--screen", "-m", "¿qué hay?",
+                   "--no-tools"])
+        assert rc == 0
+        assert built[0] == ("ollama", False)
+        assert built[1][0] == "qwen3-vl:4b"
+        assert "SOLO local" in capsys.readouterr().err
+
 
 class TestTuiScreenCommand:
     def test_tui_screen_refusal_notes_and_never_captures(self, cfg,
@@ -642,7 +800,8 @@ class TestTuiScreenCommand:
         app = AnaApp(str(cfg))
         app.cfg = load_config(cfg)
         app._command("/screen")
-        assert app.pending_screen[0]["media_type"] == "image/png"
+        assert app.pending_screen[0]["part"]["media_type"] == "image/png"
+        assert app.pending_screen[0]["channel"] == "local"
         assert "kitty" in app.transcript
 
     @pytest.mark.asyncio
@@ -682,3 +841,90 @@ class TestTuiScreenCommand:
         assert built == ["ollama", "qwen3-vl:4b"]
         assert [m["role"] for m in app.history] == ["user", "assistant"]
         assert app.history[-1]["content"] == "ok"
+
+    @pytest.mark.asyncio
+    async def test_tui_screen_cloud_turn_routes_to_cloud_vision(
+            self, tmp_path, monkeypatch):
+        """T6 in the TUI: a cloud-listed capture rides
+        cloud_provider/cloud_vision_model with the T8 image allowance
+        (mirrors the local test's stubbing style)."""
+        from ana.screen import WindowInfo
+        from ana.tui import AnaApp
+
+        cfg = _screen_cfg(tmp_path, [], cloud=["minecraft"])
+        monkeypatch.setattr("ana.screen.identify_focused_window",
+                            lambda run=None: WindowInfo("Minecraft*", "t"))
+        monkeypatch.setattr("ana.screen.grab_screen", lambda run=None: PNG)
+        built = []
+
+        def fake_build_stream(cfg_arg, provider, allow_cloud_images=False):
+            built.append((provider.name, allow_cloud_images))
+
+            def stream(msgs, model, system=None):
+                built.append(model)
+                return iter(["ok"])
+
+            return stream
+
+        monkeypatch.setattr("ana.cli.build_stream", fake_build_stream)
+        app = AnaApp(cfg, provider_override="ollama",
+                     model_override="qwen3-vl:4b", tools=False)
+        async with app.run_test() as pilot:
+            await pilot.press(*"/screen", "enter")
+            await pilot.press(*"mira", "enter")
+            for _ in range(60):          # the turn runs in a worker thread
+                await pilot.pause()
+                if len(built) >= 2:
+                    break
+        assert built[0] == ("opencode-go", True)   # provider + allowance
+        assert built[1] == "hy4-flash-free"
+        assert [m["role"] for m in app.history] == ["user", "assistant"]
+        assert app.history[-1]["content"] == "ok"
+
+
+class TestScreenRoute:
+    """T6/T8 turn-level routing (ana.cli.screen_route): one request
+    carries the whole message, so the channel aggregates across the
+    queued parts, and user /img attachments keep the blanket refusal."""
+
+    @staticmethod
+    def _screen(cloud=("minecraft",)):
+        from ana.config import ScreenConfig
+
+        return ScreenConfig(cloud_apps=tuple(cloud))
+
+    @staticmethod
+    def _entry(channel):
+        return {"part": {"media_type": "image/png", "data": "x"},
+                "channel": channel}
+
+    def test_cloud_only_queue_without_attachments_is_cloud(self):
+        from ana.cli import screen_route
+
+        provider, model, allow = screen_route(
+            self._screen(), [self._entry("cloud")], has_attachments=False)
+        assert (provider, model, allow) == (
+            "opencode-go", "hy4-flash-free", True)
+
+    def test_any_local_capture_forces_the_local_route(self):
+        from ana.cli import screen_route
+
+        queued = [self._entry("cloud"), self._entry("local")]
+        assert screen_route(self._screen(), queued, False) == (
+            "ollama", None, False)
+
+    def test_cloud_queue_missing_channel_key_defaults_local(self):
+        from ana.cli import screen_route
+
+        entry = {"part": {"media_type": "image/png", "data": "x"}}
+        assert screen_route(self._screen(), [entry], False) == (
+            "ollama", None, False)
+
+    def test_img_attachment_along_a_cloud_capture_keeps_local(self):
+        """User attachments never ride the cloud allowance: the turn
+        falls back to loopback Ollama, where attachments are allowed."""
+        from ana.cli import screen_route
+
+        queued = [self._entry("cloud")]
+        assert screen_route(self._screen(), queued,
+                            has_attachments=True) == ("ollama", None, False)

@@ -29,8 +29,9 @@ ANA_TUI_HELP = (
     "/voice [on|off|status]   voice: empty-Enter = push-to-talk,\n"
     "                   replies spoken (voxtype STT, Kokoro TTS)\n"
     "/img <ruta>        attach an image to the next message\n"
-    "/screen            capture the focused window (Umbriel; analyzed\n"
-    "                   only by the local Ollama vision model)\n"
+    "/screen            capture the focused window (Umbriel; local\n"
+    "                   Ollama by default — [screen].cloud_apps games\n"
+    "                   go to the cheap cloud vision model)\n"
     "/new               clear this conversation\n"
     "/exit (Ctrl+Q)     leave\n"
     "Tools of note: current_time (hora/fecha), system_info, "
@@ -440,11 +441,14 @@ class AnaApp(App if _TEXTUAL_INSTALLED else object):
                 return
             from . import screen as screen_mod
 
-            # T1 gate + T2 policy inside: uncertain window → no capture
-            part = screen_mod.capture_for_context(
-                self.cfg.screen.sensitive_apps, self._note)
-            if part is not None:
-                self.pending_screen.append(part)
+            # T1 gate + T2 policy + T6 channel inside: uncertain
+            # window → no capture; the channel travels with the part
+            outcome = screen_mod.capture_for_context(
+                self.cfg.screen, self._note)
+            if outcome is not None:
+                channel, part = outcome
+                self.pending_screen.append({"part": part,
+                                             "channel": channel})
                 self._refresh_status()
         else:
             self._note(f"unknown command: /{cmd}")
@@ -474,11 +478,15 @@ class AnaApp(App if _TEXTUAL_INSTALLED else object):
                 # the plain stream closure mirror: current_stream() -> fn
                 current_stream = lambda: self.stream  # noqa: E731
             elif screen_images:
-                # T3: captures ride a stream bound to the LOCAL provider
-                from .cli import build_stream
-                from .screen import LOCAL_PROVIDER
+                # T3/T6: captures ride a stream bound to the routed
+                # provider — local Ollama, or the cloud vision provider
+                # with the T8 image allowance for a cloud-only queue
+                from .cli import _cloud_kw, build_stream, screen_route
+                route_provider, _route_model, allow_cloud = screen_route(
+                    self.cfg.screen, screen_images, bool(images))
                 current_stream = lambda: build_stream(  # noqa: E731
-                    self.cfg, self.cfg.provider(LOCAL_PROVIDER))
+                    self.cfg, self.cfg.provider(route_provider),
+                    **_cloud_kw(allow_cloud))
             waifu_send({"type": "state", "state": "talk"})
             try:
                 state = _do_turn(

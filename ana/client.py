@@ -79,6 +79,7 @@ class ProviderClient:
         timeout: float = 120.0,
         keep_alive: str | None = None,
         vision_max_tokens: int | None = None,
+        allow_cloud_images: bool = False,
     ) -> None:
         if api_style not in ("chat", "anthropic"):
             raise ValueError(f"unknown api_style: {api_style!r}")
@@ -89,6 +90,10 @@ class ProviderClient:
         self.timeout = timeout
         self.keep_alive = keep_alive
         self.vision_max_tokens = vision_max_tokens
+        # T8: construction-time image allowance for the tools path
+        # (run_agent cannot pass it per call); cli/tui set it ONLY for
+        # cloud-channel screen turns.
+        self.allow_cloud_images = allow_cloud_images
 
     @classmethod
     def from_provider(cls, config, provider, **kwargs) -> "ProviderClient":
@@ -118,15 +123,23 @@ class ProviderClient:
         model: str,
         system: str | None = None,
         tools: list[dict] | None = None,
+        *,
+        allow_cloud_images: bool = False,
     ) -> Iterator[dict]:
         """Yield structured turn events (see tests/test_client_tools.py).
 
-        Provider hygiene (spec T4): image parts only ever go to
+        Provider hygiene (spec T4/T8): image parts only ever go to
         loopback/local providers — a non-local endpoint refuses them
-        before any network I/O.
+        before any network I/O. The ONLY bypass is the explicit
+        allowance (this keyword, or the construction-time flag used by
+        the tools path which cannot pass it per call): cli/tui set it
+        ONLY for cloud-channel screen turns screened by
+        ``[screen].cloud_apps`` — user /img attachments and every other
+        turn keep the blanket refusal.
         """
         if any("images" in m for m in messages) and not is_local_url(
-                self.base_url):
+                self.base_url) and not (allow_cloud_images
+                                        or self.allow_cloud_images):
             raise ProviderError(
                 "image payloads are only sent to local (loopback) "
                 f"providers; {self.base_url} is not local — "

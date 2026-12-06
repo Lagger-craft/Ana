@@ -6,7 +6,13 @@ explicitly user-initiated (``/screen`` in the REPL and the TUI,
 window and its app id are identified with certainty (unknown, unparseable
 or absent → no capture and no image bytes); the ``[screen].sensitive_apps``
 check runs BEFORE grim; the capture is analyzed by the local Ollama
-vision model only (spec T1-T4).
+vision model only (spec T1-T4). S6/T6 adds the ``[screen].cloud_apps``
+channel: a confidently identified, NON-sensitive app matching a cloud
+rule (the user's examples are games — Minecraft, Steam, Epic/Fortnite)
+may ride the cheap cloud vision provider, while ``sensitive_apps`` ALWAYS
+stay local (sensitive wins over cloud on any overlap); T7 lets the
+documented Xwayland app-id shape classify through the certainty gate
+instead of failing it, still fail-closed on an empty/unknown token.
 
 This leaf module also hosts the shared vision-image resize seam
 (ffprobe/ffmpeg helpers): the capture path downscales grim's
@@ -29,6 +35,8 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
+
+from .config import ScreenConfig
 
 #: Provider that MUST analyze screen captures (spec T3, local-only).
 LOCAL_PROVIDER = "ollama"
@@ -58,11 +66,33 @@ class CaptureDecision:
     allowed: bool
     sensitive: bool
     message: str
+    #: Turn channel (T6/S6): "cloud" only for a non-sensitive capture
+    #: matching a cloud_apps rule; everything else (incl. sensitive
+    #: apps, unknown windows) is "local" — sensitive ALWAYS wins.
+    channel: str = "local"
+
+
+#: The documented Xwayland app-id marker (live example from Umbriel):
+#: ``app_id="[Xwayland] Minecraft* 1.21.1"`` — the first token after
+#: it is the identity class token; the rest is title noise (T7/S6).
+XWAYLAND_TAG = "[Xwayland]"
 
 
 def _certain(app_id: str, title: str) -> WindowInfo | None:
     # app ids are single tokens (kitty, org.kde.konsole): an empty value,
     # a placeholder or embedded whitespace means identity is NOT certain.
+    # The one documented exception (T7) is the Xwayland shape: identity
+    # is the FIRST token after the marker (certain if non-empty),
+    # everything after it becomes title noise; a marker without a token
+    # still fails closed.
+    if app_id.startswith(XWAYLAND_TAG):
+        parts = app_id[len(XWAYLAND_TAG):].split()
+        if not parts:
+            return None
+        app_id = parts[0]
+        rest = " ".join(parts[1:])
+        if rest:
+            title = f"{title} {rest}".strip()
     if not app_id or app_id in ("<none>", "none", "null"):
         return None
     if any(ch.isspace() for ch in app_id):
@@ -127,9 +157,20 @@ def identify_focused_window(run=None) -> WindowInfo | None:
     return parse_focused_window(proc.stdout or "")
 
 
+def _cloud_match(app_id: str, rules: Iterable[str]) -> bool:
+    """T6: case-insensitive substring match of a cloud_apps rule
+    against the identity class token (users type: "minecraft",
+    "steam", "fortnite", "epic"). An empty rule never matches."""
+    app = app_id.lower()
+    return any(rule and rule.lower() in app for rule in rules)
+
+
 def decide_capture(window: WindowInfo | None,
-                   sensitive_apps: Iterable[str]) -> CaptureDecision:
-    """T1 capture gate + T2 pre-capture policy (checked BEFORE grim)."""
+                   sensitive_apps: Iterable[str],
+                   cloud_apps: Iterable[str] = ()) -> CaptureDecision:
+    """T1 capture gate + T2 pre-capture policy (checked BEFORE grim)
+    plus the T6/S6 channel: "cloud" only when the app matches a
+    cloud_apps rule AND is NOT sensitive — sensitive ALWAYS local."""
     if window is None:
         return CaptureDecision(
             False, False,
@@ -141,8 +182,11 @@ def decide_capture(window: WindowInfo | None,
             True, True,
             f"app sensible detectada ({window.app_id}): la captura se "
             "procesa SOLO local con el modelo de visión de Ollama — "
-            "nunca se envía a otro proveedor")
-    return CaptureDecision(True, False, "")
+            "nunca se envía a otro proveedor",
+            "local")
+    if _cloud_match(window.app_id, cloud_apps):
+        return CaptureDecision(True, False, "", "cloud")
+    return CaptureDecision(True, False, "", "local")
 
 
 def grab_screen(run=None) -> bytes | None:
@@ -266,20 +310,25 @@ def downscale_capture(data: bytes) -> bytes:
                 pass
 
 
-def capture_for_context(sensitive_apps: Iterable[str],
-                        announce: Callable[[str], None]) -> dict | None:
-    """T1+T2 gate shared by the REPL, the TUI and one-shot mode.
+def capture_for_context(screen: ScreenConfig,
+                        announce: Callable[[str], None]) -> tuple[str, dict] | None:
+    """T1+T2+T6 gate shared by the REPL, the TUI and one-shot mode.
 
-    identify → policy → grim, in that order. Returns the message image
-    part, or None — in which case NO image bytes were produced (unknown
-    window or grim failure) and ``announce`` already got the reason. A
-    confidently identified sensitive app is announced as local-only
-    BEFORE grim runs (spec T2). After a permitted grab the bytes are
-    downscaled to $ANA_IMAGE_MAX_PX before base64 (fail-soft, see
-    :func:`downscale_capture`).
+    identify → policy → grim, in that order. Takes the FULL
+    ``ScreenConfig`` (sensitive_apps + cloud_apps + cloud route).
+    Returns ``(channel, part)`` — channel "cloud" only for a
+    cloud-routed, non-sensitive capture — or None, in which case NO
+    image bytes were produced (unknown window or grim failure) and
+    ``announce`` already got the reason. A confidently identified
+    sensitive app is announced as local-only BEFORE grim runs (spec
+    T2); a cloud capture announces the cloud model after the grab;
+    every other permitted capture keeps the local "en cola" line.
+    After a permitted grab the bytes are downscaled to $ANA_IMAGE_MAX_PX
+    before base64 (fail-soft, see :func:`downscale_capture`).
     """
     window = identify_focused_window()
-    decision = decide_capture(window, sensitive_apps)
+    decision = decide_capture(window, screen.sensitive_apps,
+                              screen.cloud_apps)
     if not decision.allowed:
         announce(decision.message)
         return None
@@ -290,6 +339,11 @@ def capture_for_context(sensitive_apps: Iterable[str],
         announce(GRAB_FAILED_MSG)
         return None
     data = downscale_capture(data)
-    announce(f"(captura de pantalla en cola: {window.app_id} — "
-             "análisis solo local con Ollama)")
-    return image_part(data)
+    channel = decision.channel
+    if channel == "cloud":
+        announce(f"(captura de juego: análisis cloud con "
+                 f"{screen.cloud_vision_model})")
+    else:
+        announce(f"(captura de pantalla en cola: {window.app_id} — "
+                 "análisis solo local con Ollama)")
+    return channel, image_part(data)

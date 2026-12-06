@@ -85,6 +85,19 @@ vision_max_tokens = 1024
 # the app ids you consider sensitive yourself.
 [screen]
 sensitive_apps = []
+# Cloud vision for games (spec S6, T6): case-insensitive substrings
+# matched against the window's app-id token — the user's examples:
+# "minecraft", "steam", "fortnite", "epic". A capture whose app matches
+# one of these rules may be analyzed by the cheap cloud vision model
+# below. sensitive_apps WINS over cloud_apps on any overlap (such a
+# capture stays local). Empty list = nothing is cloud-eligible.
+cloud_apps = []
+# Provider + model used for cloud-eligible captures. cloud_provider must
+# exist under [providers]; the model comes from the live OpenCode
+# catalog (verified in spec log L17): hy4-flash-free — image/jpeg+png+
+# webp+gif, 1,048,576 ctx, free tier.
+cloud_provider = "opencode-go"
+cloud_vision_model = "hy4-flash-free"
 '''
 
 
@@ -114,9 +127,20 @@ class Provider:
 
 @dataclass(frozen=True)
 class ScreenConfig:
-    """[screen] — stage-1 screen context policy (spec T1/T2): app ids
-    checked before every capture; empty by default (the user's list)."""
+    """[screen] — screen-context policy (spec T1/T2 + T6/S6): app ids
+    checked before every capture; empty by default (the user's lists).
+
+    ``sensitive_apps`` captures are local-only (T2/T3). ``cloud_apps``
+    (T6) lets a confidently identified NON-sensitive match ride the
+    cheap cloud vision route (``cloud_provider`` +
+    ``cloud_vision_model``); sensitive wins over cloud on any overlap.
+    ``hy4-flash-free`` is the vision model from the live OpenCode
+    catalog (verified in spec log L17).
+    """
     sensitive_apps: tuple[str, ...] = ()
+    cloud_apps: tuple[str, ...] = ()
+    cloud_provider: str = "opencode-go"
+    cloud_vision_model: str = "hy4-flash-free"
 
 
 @dataclass(frozen=True)
@@ -210,7 +234,10 @@ def load_config(path: str | Path) -> Config:
     screen_block = data.get("screen", {})
     if not isinstance(screen_block, dict):
         raise ConfigError(f"{path}: [screen] must be a table")
-    bad_screen = sorted(set(screen_block) - {"sensitive_apps"})
+    bad_screen = sorted(
+        set(screen_block)
+        - {"sensitive_apps", "cloud_apps", "cloud_provider",
+           "cloud_vision_model"})
     if bad_screen:
         raise ConfigError(
             f"{path}: unknown keys in [screen]: {', '.join(bad_screen)}")
@@ -219,12 +246,36 @@ def load_config(path: str | Path) -> Config:
             or any(not isinstance(a, str) for a in raw_apps)):
         raise ConfigError(
             f"{path}: [screen].sensitive_apps must be a list of strings")
+    raw_cloud = screen_block.get("cloud_apps", [])
+    if (not isinstance(raw_cloud, list)
+            or any(not isinstance(a, str) for a in raw_cloud)):
+        raise ConfigError(
+            f"{path}: [screen].cloud_apps must be a list of strings")
+    screen_defaults = ScreenConfig()
+    cloud_provider = screen_block.get("cloud_provider",
+                                      screen_defaults.cloud_provider)
+    cloud_model = screen_block.get("cloud_vision_model",
+                                   screen_defaults.cloud_vision_model)
+    for key, value in (("cloud_provider", cloud_provider),
+                       ("cloud_vision_model", cloud_model)):
+        if not isinstance(value, str):
+            raise ConfigError(f"{path}: [screen].{key} must be a string")
 
     cfg = Config(
         default_provider=default_provider,
         providers=providers,
         system_prompt=str(data.get("system_prompt", "")),
-        screen=ScreenConfig(sensitive_apps=tuple(raw_apps)),
+        screen=ScreenConfig(
+            sensitive_apps=tuple(raw_apps),
+            cloud_apps=tuple(raw_cloud),
+            cloud_provider=cloud_provider,
+            cloud_vision_model=cloud_model),
     )
     cfg.provider()  # validates default_provider exists
+    if "cloud_provider" in screen_block or raw_cloud:
+        # T6: a CONFIGURED cloud route must name an existing provider.
+        # The bare default alone stays unvalidated so minimal configs
+        # without opencode-go keep loading — an unusable route then
+        # fails actionably at turn time via cfg.provider().
+        cfg.provider(cloud_provider)
     return cfg

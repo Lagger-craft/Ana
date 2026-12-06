@@ -300,6 +300,54 @@ class TestImageProviderHygiene:
                 [{"role": "user", "content": "x", "images": [_img()]}],
                 model="m1"))
 
+    def test_allow_cloud_images_keyword_bypasses_the_refusal(self):
+        """T8/S6: ONLY the explicit keyword (cloud-channel screen turns)
+        opens the non-loopback image guard — and the image still rides
+        in the payload."""
+        client = ProviderClient(base_url="http://192.0.2.1:9/v1",
+                                api_style="chat")
+        seen = {}
+
+        def fake_open(url, payload):
+            seen["payload"] = payload
+            return iter([{"type": "text", "content": "ok"},
+                         {"type": "finish", "finish_reason": "stop"}])
+
+        client._open_stream_turn = fake_open
+        out = list(client.stream_turn(
+            [{"role": "user", "content": "x", "images": [_img()]}],
+            model="m1", allow_cloud_images=True))
+        assert out[0] == {"type": "text", "content": "ok"}
+        msg = seen["payload"]["messages"][0]
+        assert msg["content"][1]["image_url"]["url"] == (
+            "data:image/png;base64,QUJD")
+
+    def test_allowance_may_carry_at_client_construction(self):
+        """run_agent calls stream_turn WITHOUT extra kwargs, so a
+        cloud-channel screen client carries the allowance at
+        construction; construction without it still refuses (the two
+        refusal tests above pin the default)."""
+        client = ProviderClient(base_url="http://192.0.2.1:9/v1",
+                                api_style="chat", allow_cloud_images=True)
+        client._open_stream_turn = lambda url, payload: iter([
+            {"type": "finish", "finish_reason": "stop"}])
+        events = list(client.stream_turn(
+            [{"role": "user", "content": "x", "images": [_img()]}],
+            model="m1"))
+        assert events == [{"type": "finish", "finish_reason": "stop"}]
+
+    def test_local_url_still_needs_no_allowance(self):
+        """is_local_url behavior is unchanged: loopback endpoints pass
+        the guard with the default allowance (no policy flag needed)."""
+        client = ProviderClient(base_url="http://127.0.0.1:11434/v1",
+                                api_style="chat")
+        client._open_stream_turn = lambda url, payload: iter([
+            {"type": "finish", "finish_reason": "stop"}])
+        events = list(client.stream_turn(
+            [{"role": "user", "content": "x", "images": [_img()]}],
+            model="qwen3-vl:4b"))
+        assert events == [{"type": "finish", "finish_reason": "stop"}]
+
 
 class TestReasoningDeltas:
     def test_chat_reasoning_delta_yields_reasoning_event_and_not_text(self):

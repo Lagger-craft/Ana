@@ -67,7 +67,7 @@ To let Ana search the web, also export `TAVILY_API_KEY`
 .venv/bin/ana chat               # same as bare `ana`
 .venv/bin/ana -m "busca que hay de nuevo en hyprland"  # may search with TAVILY_API_KEY
 .venv/bin/ana -m "info del sistema"                    # picks system_info tool
-.venv/bin/ana --screen -m "¿qué se ve en mi pantalla?"  # capture → local vision only
+.venv/bin/ana --screen -m "¿qué se ve en mi pantalla?"  # capture → local vision (cloud-listed games → cloud vision)
 .venv/bin/ana init               # (re)create the starter config
 .venv/bin/ana talk               # headless voice hotkey round (see Voice)
 ```
@@ -75,7 +75,8 @@ To let Ana search the web, also export `TAVILY_API_KEY`
 REPL commands: `/exit`, `/new` (clear history), `/model [name]`,
 `/provider [name]`, `/tools [on|off|list]`, `/voice [on|off|status]`,
 `/img <ruta>` (queue images for the next message), `/screen` (queue a
-local-only screen capture — see [Screen context](#screen-context-umbriel-stage-1)).
+screen capture — local by default, `[screen].cloud_apps` games go to
+cloud vision — see [Screen context](#screen-context-umbriel-stage-1)).
 
 ### TUI (Phase 4)
 
@@ -141,7 +142,7 @@ own memory tools `memory_save` / `memory_search` (Engram — see
 
 Punctual screen context for the **Umbriel** compositor, started
 explicitly by you — never automatic (spec
-`odd/tasks/umbriel-screen-context.md`, T1-T5):
+`odd/tasks/umbriel-screen-context.md`, T1-T8):
 
 ```sh
 .venv/bin/ana --screen -m "¿qué se ve en mi pantalla?"   # one-shot
@@ -152,31 +153,62 @@ explicitly by you — never automatic (spec
   capture happens only when the focused window and its app id are
   identified with certainty. Unknown, unparseable or absent → no
   capture, a clear message, and **no image bytes are ever produced**.
+- **Xwayland identity (T7/S6):** Xwayland windows like
+  `app_id="[Xwayland] Minecraft* 1.21.1"` classify on their WM_CLASS
+  token — the first token after the marker (e.g. `Minecraft*`) is the
+  identity, everything after it is title noise. A marker without a
+  usable token still refuses capture (fail closed).
 - **Pre-capture policy (T2):** the `[screen].sensitive_apps` list is
   checked **before** `grim` runs; a confidently identified sensitive
   app is announced as local-only first, then captured.
-- **Local-only routing (T3):** screen captures are always analyzed by
+- **Local routing (T3):** by default screen captures are analyzed by
   the local Ollama `vision_model` (`qwen3-vl:4b`) — the provider is
   pinned to `ollama` for that turn and `--provider` / `--model` /
   `/model` overrides are bypassed. A sensitive-app capture never
   reaches OpenCode or any other non-local provider.
-- **Provider hygiene (T4):** the client itself refuses image payloads
-  to any non-loopback base URL, so no image can leave the machine even
-  by misconfiguration. OpenCode Go stays **text-only**; its key is read
-  from the `OPENCODE_API_KEY` environment variable and never lives in
-  the repository.
+- **Cloud vision for games (T6/S6):** apps listed in
+  `[screen].cloud_apps` (case-insensitive substrings matched against
+  the app-id token — your examples: `minecraft`, `steam`, `fortnite`,
+  `epic`) are announced «(captura de juego: análisis cloud con …)» and
+  routed to `[screen].cloud_provider` with `[screen].cloud_vision_model`
+  — the template ships `hy4-flash-free` from the live OpenCode catalog
+  (jpeg/png/webp/gif, ~1M context, free tier). **Priority rules:**
+  `sensitive_apps` always wins over `cloud_apps` (an app on both lists
+  stays local-only), an empty `cloud_apps` list means **nothing** is
+  cloud-eligible, and everything else keeps the local default. One
+  message is one request, so a mixed queue (any local capture, or a
+  plain `/img` attachment riding along) falls back to the local route
+  for the whole turn.
+- **Provider hygiene (T4/T8):** the client itself refuses image
+  payloads to any non-loopback base URL **unless the turn is a
+  screened cloud-channel screen turn** — `allow_cloud_images` is passed
+  only there by the REPL, TUI and one-shot paths; user `/img`
+  attachments and every other turn keep the blanket refusal, so no
+  image can leave the machine by misconfiguration. OpenCode Go is
+  otherwise **text-only**; its key is read from the
+  `OPENCODE_API_KEY` environment variable and never lives in the
+  repository.
 
-Config example (`~/.config/ana/config.toml`) — the list ships empty on
-purpose; add the app ids **you** consider sensitive:
+Config example (`~/.config/ana/config.toml`) — both lists ship empty
+on purpose; add the app ids **you** consider sensitive, and only the
+games **you** want on cloud vision:
 
 ```toml
 [screen]
-sensitive_apps = []
+sensitive_apps = []          # wins over cloud_apps on any overlap;
+                             # [] = nothing sensitive
+cloud_apps = []              # case-insensitive app-id substrings, e.g.
+                             # ["minecraft", "steam", "fortnite", "epic"];
+                             # [] = nothing cloud-eligible
+cloud_provider = "opencode-go"       # must exist under [providers]
+cloud_vision_model = "hy4-flash-free"  # live OpenCode catalog (L17)
 ```
 
-**Privacy notes:** captures are analyzed by the local vision model only
-(no cloud provider ever receives a screen image); refused windows leave
-no bytes behind. Needs `grim` and a running Umbriel session
+**Privacy notes:** by default captures are analyzed by the local
+vision model only; the **only** cloud path is an explicit
+`[screen].cloud_apps` match (never a sensitive app, never an
+unidentified window, never a plain `/img` attachment); refused windows
+leave no bytes behind. Needs `grim` and a running Umbriel session
 (`umbriel focused-window`); outside Umbriel the gate just refuses with
 a clear message.
 

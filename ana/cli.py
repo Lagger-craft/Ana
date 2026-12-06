@@ -24,7 +24,7 @@ from . import __version__
 from . import memory
 from .agent import AgentError, ToolRegistry, run_agent
 from .client import ProviderClient, ProviderError
-from .config import Config, ConfigError, Provider, load_config, write_template, default_config_path
+from .config import Config, ConfigError, Provider, ScreenConfig, load_config, write_template, default_config_path
 # screen is the leaf module: it hosts the shared ffprobe/ffmpeg resize
 # seam (used by _encode_image and by the screen capture path). The
 # dependency must stay cli → screen, never the reverse.
@@ -42,14 +42,46 @@ COMMAND_HELP = (
     "/tools [on|off|list], /voice [on|off|status], /screen")
 
 
-def build_stream(cfg: Config, provider: Provider) -> StreamFn:
-    """Return a stream function bound to the given provider."""
-    client = ProviderClient.from_provider(cfg, provider)
+def build_stream(cfg: Config, provider: Provider,
+                 allow_cloud_images: bool = False) -> StreamFn:
+    """Return a stream function bound to the given provider.
+
+    ``allow_cloud_images`` is True ONLY for cloud-channel screen turns
+    (T8): that screened capture may pass the non-loopback image
+    refusal; every other turn keeps it (default False).
+    """
+    client = ProviderClient.from_provider(
+        cfg, provider, allow_cloud_images=allow_cloud_images)
 
     def stream(messages, model, system=None):
         return client.stream_chat(messages, model, system=system)
 
     return stream
+
+
+def _cloud_kw(allow_cloud_images: bool) -> dict:
+    """T8: only a cloud-channel screen turn passes the image allowance
+    on to the stream builder/adaptor; every other call keeps the default
+    blanket refusal untouched."""
+    return {"allow_cloud_images": True} if allow_cloud_images else {}
+
+
+def screen_route(screen: ScreenConfig, screen_parts: list[dict],
+                 has_attachments: bool) -> tuple[str, str | None, bool]:
+    """T6/T8: ``(provider, model, allow_cloud_images)`` for a capture turn.
+
+    One request carries the whole message, so the channel aggregates
+    across the queue: cloud ONLY when every queued capture rides the
+    "cloud" channel and no plain /img attachment travels along — a
+    single sensitive/local capture keeps the whole turn on loopback
+    Ollama, and user attachments keep the blanket image refusal (they
+    never ride the allowance). Entries without a channel default to
+    "local" (fail safe).
+    """
+    channels = {part.get("channel", "local") for part in screen_parts}
+    if channels == {"cloud"} and not has_attachments:
+        return screen.cloud_provider, screen.cloud_vision_model, True
+    return LOCAL_PROVIDER, None, False
 
 
 def parse_command(line: str) -> tuple[str, str]:
@@ -219,12 +251,14 @@ def run_repl(
             elif cmd == "screen":
                 from . import screen as screen_mod
 
-                # T1 gate + T2 policy inside: uncertain window → no
-                # capture; the sensitive-app note precedes grim.
-                part = screen_mod.capture_for_context(
-                    cfg.screen.sensitive_apps, emit)
-                if part is not None:
-                    pending_screen.append(part)
+                # T1 gate + T2 policy + T6 channel inside: uncertain
+                # window → no capture; the sensitive-app note precedes
+                # grim. The channel travels with the queued part.
+                outcome = screen_mod.capture_for_context(cfg.screen, emit)
+                if outcome is not None:
+                    channel, part = outcome
+                    pending_screen.append({"part": part,
+                                           "channel": channel})
                 continue
             elif cmd == "model":
                 if arg:
@@ -288,10 +322,15 @@ def run_repl(
         pending_screen.clear()
         turn_stream = current_stream
         if screen_parts and not injected:
-            # T3: captures ride a stream bound to the LOCAL provider
+            # T3/T6: captures ride a stream bound to the routed
+            # provider — local → Ollama, cloud-only queue →
+            # cfg.screen.cloud_provider with the T8 image allowance
             # (the injected test stream keeps observing the turn)
+            route_provider, _route_model, allow_cloud = screen_route(
+                cfg.screen, screen_parts, bool(attachments))
             turn_stream = lambda: build_stream(  # noqa: E731
-                cfg, cfg.provider(LOCAL_PROVIDER))
+                cfg, cfg.provider(route_provider),
+                **_cloud_kw(allow_cloud))
         # S15b: the REPL drives the overlay like the TUI does — the
         # avatar stays in `talk` for the WHOLE turn (streaming, tools
         # and, with voice, the speak), the subtitle gets every NEW
@@ -435,22 +474,28 @@ def _do_turn(cfg, provider, models, model, history, line, emit,
     user turn out of history. ``images`` (pending attachments) ride on
     this user message once and then leave history untouched.
 
-    ``screen_images`` are pre-encoded /screen capture parts (T3): they
-    pin the turn to the local Ollama route — provider ``ollama`` and its
+    ``screen_images`` are pre-encoded /screen capture entries
+    ``{"part", "channel"}`` (T3/T6): local-channel captures pin the
+    turn to the local Ollama route — provider ``ollama`` and its
     ``vision_model`` — bypassing the session provider and any per-turn
     model override, so a sensitive capture can never leave locally.
+    A queue where EVERY entry is cloud-channel (and no plain /img
+    attachment rides along) routes to ``screen.cloud_provider`` with
+    ``screen.cloud_vision_model`` and passes the explicit T8 image
+    allowance; anything mixed stays local (sensitive priority).
     """
     has_images = bool(images)
     has_screen = bool(screen_images)
+    allow_cloud = False
     if has_screen:
-        provider = LOCAL_PROVIDER
-        model = None
+        provider, model, allow_cloud = screen_route(
+            cfg.screen, screen_images, has_images)
     base_len = len(history)
     user_msg = _user_message(line, images)
     if has_screen:
         user_msg = {"role": "user", "content": line,
                     "images": list(user_msg.get("images", []))
-                    + list(screen_images)}
+                    + [entry["part"] for entry in screen_images]}
     history.append(user_msg)
     active_model = _model_for_turn(
         cfg.provider(provider), model,
@@ -461,7 +506,9 @@ def _do_turn(cfg, provider, models, model, history, line, emit,
     used_tools = tools_on and active_registry is not None and len(active_registry)
     try:
         if used_tools:
-            client = client_fx if client_fx is not None else _turn_client(cfg, provider)
+            client = (client_fx if client_fx is not None
+                      else _turn_client(cfg, provider,
+                                        allow_cloud_images=allow_cloud))
             run_agent(
                 client, history, active_model, active_registry,
                 emit=emit, system=system, max_rounds=max_rounds,
@@ -469,7 +516,8 @@ def _do_turn(cfg, provider, models, model, history, line, emit,
             )
         else:
             _plain_stream(history, active_model, system, emit,
-                          current_stream, client_fx)
+                          current_stream, client_fx,
+                          allow_cloud_images=allow_cloud)
     except (ProviderError, ConfigError, AgentError) as exc:
         msg = str(exc)
         if used_tools and "HTTP 4" in msg:
@@ -495,12 +543,13 @@ def _do_turn(cfg, provider, models, model, history, line, emit,
 
 
 def _plain_stream(history, active_model, system, emit, current_stream,
-                  client_fx):
+                  client_fx, allow_cloud_images=False):
     """Stream a reply without tools; append assistant to history."""
     reply = []
     if client_fx is not None:
         events = client_fx.stream_turn(history, active_model, system=system,
-                                       tools=None)
+                                       tools=None,
+                                       **_cloud_kw(allow_cloud_images))
         for ev in events:
             if ev["type"] == "text":
                 emit(ev["content"])
@@ -514,9 +563,11 @@ def _plain_stream(history, active_model, system, emit, current_stream,
     history.append({"role": "assistant", "content": "".join(reply)})
 
 
-def _turn_client(cfg: Config, provider_name: str) -> ProviderClient:
+def _turn_client(cfg: Config, provider_name: str,
+                 allow_cloud_images: bool = False) -> ProviderClient:
     p = cfg.provider(provider_name)
-    return ProviderClient.from_provider(cfg, p)
+    return ProviderClient.from_provider(
+        cfg, p, allow_cloud_images=allow_cloud_images)
 
 
 def _default_registry() -> ToolRegistry:
@@ -635,8 +686,10 @@ def main(argv: list[str] | None = None) -> int:
                              "the provider's vision_model is used for it")
     parser.add_argument("--screen", action="store_true",
                         help="capture the focused window (Umbriel + grim) "
-                             "and attach it to -m; analyzed ONLY by the "
-                             "local Ollama vision model")
+                             "and attach it to -m; analyzed by the local "
+                             "Ollama vision model, except apps listed in "
+                             "[screen].cloud_apps (games) which use the "
+                             "cheap cloud vision model")
 
     args = parser.parse_args(argv)
 
@@ -663,24 +716,30 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.message:
             cfg = load_config(cfg_path)
-            screen_part = None
+            screen_outcome = None
+            allow_cloud = False
             if args.screen:
                 from . import screen as screen_mod
 
-                # T1 gate + T2 policy: refused → nothing captured,
-                # nothing sent (reason already printed to stderr).
-                screen_part = screen_mod.capture_for_context(
-                    cfg.screen.sensitive_apps,
+                # T1 gate + T2 policy + T6 channel: refused → nothing
+                # captured, nothing sent (reason already on stderr).
+                screen_outcome = screen_mod.capture_for_context(
+                    cfg.screen,
                     lambda text: print(text, file=sys.stderr))
-                if screen_part is None:
+                if screen_outcome is None:
                     return 1
-            if screen_part is not None:
-                # T3: forced local route — provider ollama + its
-                # vision_model, --provider/--model bypassed.
-                provider_name = LOCAL_PROVIDER
-                p = cfg.provider(LOCAL_PROVIDER)
-                model = p.vision_model or p.default_model
+            if screen_outcome is not None:
+                # T3/T6: forced route — local Ollama or the screened
+                # cloud vision provider; --provider/--model bypassed.
+                # T8: only the cloud route carries the image allowance.
+                channel, screen_part = screen_outcome
                 attached = args.image or []
+                provider_name, model, allow_cloud = screen_route(
+                    cfg.screen,
+                    [{"part": screen_part, "channel": channel}],
+                    bool(attached))
+                p = cfg.provider(provider_name)
+                model = model or p.vision_model or p.default_model
                 user_msg = {"role": "user", "content": args.message,
                             "images": [_encode_image(a) for a in attached]
                             + [screen_part]}
@@ -694,14 +753,15 @@ def main(argv: list[str] | None = None) -> int:
                     else p.default_model)
             try:
                 if args.no_tools:
-                    stream = build_stream(cfg, p)
+                    stream = build_stream(cfg, p, **_cloud_kw(allow_cloud))
                     for text in stream([user_msg],
                                        model, system=_system_prompt(cfg)):
                         print(text, end="", flush=True)
                     print()
                 else:
                     run_agent(
-                        _turn_client(cfg, provider_name),
+                        _turn_client(cfg, provider_name,
+                                     allow_cloud_images=allow_cloud),
                         [user_msg],
                         model, _default_registry(),
                         emit=lambda t: print(t, end="", flush=True),

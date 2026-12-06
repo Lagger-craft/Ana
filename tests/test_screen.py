@@ -11,6 +11,7 @@ import subprocess
 
 import pytest
 
+from ana.config import ScreenConfig
 from ana.screen import (
     WindowInfo,
     decide_capture,
@@ -60,6 +61,34 @@ class TestParseFocusedWindow:
         assert parse_focused_window('{"app_id": "", "title": "x"}') is None
         assert parse_focused_window('{"title": "x"}') is None
 
+    def test_xwayland_app_id_parses_to_identity_class_token(self):
+        """T7/S6: the documented Xwayland shape
+        ``app_id="[Xwayland] Minecraft* 1.21.1"`` — identity is the
+        FIRST token after the marker, certain if non-empty; everything
+        after it is title noise."""
+        w = parse_focused_window(
+            "*[Xwayland] Minecraft* 1.21.1\tMinecraft 1.21.1\t"
+            "[tile 1x1+0+0]\n")
+        assert w is not None
+        assert w.app_id == "Minecraft*"
+        assert "1.21.1" in w.title      # the remainder is title noise
+
+    def test_xwayland_json_app_id_parses_to_identity_class_token(self):
+        w = parse_focused_window(
+            '{"app_id": "[Xwayland] steam_app_440", "title": "TF2"}')
+        assert w == WindowInfo(app_id="steam_app_440", title="TF2")
+
+    @pytest.mark.parametrize("raw", [
+        "*[Xwayland]\tTitle\t[tile 1x1+0+0]",       # no token at all
+        "*[Xwayland]   \tTitle\t[tile 1x1+0+0]",    # whitespace only
+        '{"app_id": "[Xwayland]", "title": "x"}',
+        '{"app_id": "[Xwayland] <none>", "title": "x"}',
+    ])
+    def test_xwayland_without_a_token_fails_closed(self, raw):
+        """T7: the marker without a usable identity token still means
+        identity is NOT certain → no capture (fail closed)."""
+        assert parse_focused_window(raw) is None
+
 
 class TestIdentifyFocusedWindow:
     def test_runs_umbriel_focused_window_and_parses(self):
@@ -108,6 +137,98 @@ class TestDecideCapture:
         assert d.sensitive is True
         assert "secret.app" in d.message
         assert "SOLO local" in d.message
+        assert d.channel == "local"      # sensitive is ALWAYS local
+
+    def test_cloud_rule_match_routes_to_cloud_channel(self):
+        """T6/S6: a non-sensitive app matching a [screen].cloud_apps
+        rule captures on the ``cloud`` channel."""
+        d = decide_capture(WindowInfo("Minecraft*", "t"), [],
+                           cloud_apps=["minecraft"])
+        assert d.allowed is True
+        assert d.sensitive is False
+        assert d.channel == "cloud"
+
+    @pytest.mark.parametrize("app_id, rule", [
+        ("steam_app_123", "STEAM"),       # case-insensitive
+        ("Fortnite*", "fortnite"),
+        ("Minecraft*", "minecraft"),
+        ("epic", "epic"),
+    ])
+    def test_cloud_match_is_case_insensitive_substring(self, app_id, rule):
+        d = decide_capture(WindowInfo(app_id, "t"), [], cloud_apps=[rule])
+        assert d.channel == "cloud"
+
+    @pytest.mark.parametrize("cloud", [[], ["not-this-app"]])
+    def test_non_matching_app_stays_on_the_local_channel(self, cloud):
+        d = decide_capture(WindowInfo("kitty", "t"), [], cloud_apps=cloud)
+        assert d.allowed is True
+        assert d.channel == "local"
+
+    def test_sensitive_wins_over_cloud_on_any_overlap(self):
+        """T6: an app on BOTH lists stays local — sensitive priority."""
+        d = decide_capture(WindowInfo("secret.app", "t"),
+                           ["secret.app"], cloud_apps=["secret"])
+        assert d.allowed is True
+        assert d.sensitive is True
+        assert d.channel == "local"
+
+    def test_unknown_window_never_has_a_cloud_channel(self):
+        d = decide_capture(None, [], cloud_apps=["minecraft"])
+        assert d.allowed is False
+        assert d.channel == "local"
+
+
+class TestCaptureForContextChannel:
+    """T6: capture_for_context takes the FULL ScreenConfig (announce
+    seam unchanged) and returns ``(channel, part)`` — ``"cloud"`` only
+    for a cloud-routed, non-sensitive capture, announced with the
+    cloud model; every other capture keeps the local announcement."""
+
+    PNG = b"\x89PNG\r\n\x1a\nfake"
+
+    def _capture(self, monkeypatch, screen, app_id="kitty"):
+        from ana import screen as screen_mod
+
+        monkeypatch.setattr(screen_mod, "identify_focused_window",
+                            lambda run=None: WindowInfo(app_id, "T"))
+        monkeypatch.setattr(screen_mod, "grab_screen",
+                            lambda run=None: self.PNG)
+        notes = []
+        outcome = screen_mod.capture_for_context(screen, notes.append)
+        return outcome, "\n".join(notes)
+
+    def test_cloud_capture_returns_cloud_channel_and_announces_model(
+            self, monkeypatch):
+        screen = ScreenConfig(cloud_apps=("minecraft",))
+        outcome, notes = self._capture(monkeypatch, screen,
+                                       app_id="Minecraft*")
+        assert outcome is not None
+        channel, part = outcome
+        assert channel == "cloud"
+        assert part["media_type"] == "image/png"
+        assert "captura de juego" in notes
+        assert "hy4-flash-free" in notes
+
+    def test_default_capture_returns_local_channel_and_announcement(
+            self, monkeypatch):
+        outcome, notes = self._capture(monkeypatch, ScreenConfig())
+        assert outcome is not None
+        channel, part = outcome
+        assert channel == "local"
+        assert part["media_type"] == "image/png"
+        assert "solo local con Ollama" in notes
+
+    def test_sensitive_cloud_overlap_stays_local_with_announcement(
+            self, monkeypatch):
+        screen = ScreenConfig(sensitive_apps=("secret.app",),
+                              cloud_apps=("secret",))
+        outcome, notes = self._capture(monkeypatch, screen,
+                                       app_id="secret.app")
+        assert outcome is not None
+        channel, _part = outcome
+        assert channel == "local"
+        assert "SOLO local" in notes
+        assert "captura de juego" not in notes
 
 
 class TestGrabScreen:
@@ -200,8 +321,10 @@ class TestCaptureDownscale:
                             lambda *a, **k: WindowInfo("kitty", "Title"))
         monkeypatch.setattr(screen, "grab_screen",
                             lambda *a, **k: png_bytes)
-        part = screen.capture_for_context([], lambda m: None)
-        assert part is not None, "a permitted capture must yield a part"
+        outcome = screen.capture_for_context(ScreenConfig(), lambda m: None)
+        assert outcome is not None, "a permitted capture must yield a part"
+        channel, part = outcome
+        assert channel == "local"
         assert part["media_type"] == "image/png"
         return base64.b64decode(part["data"])
 

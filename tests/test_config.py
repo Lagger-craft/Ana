@@ -118,6 +118,91 @@ default_model = "m1"
         with pytest.raises(ConfigError, match=needle):
             load_config(cfg_path)
 
+    # --- T6/S6: cloud vision keys -------------------------------
+
+    def test_cloud_defaults(self, tmp_path):
+        cfg = load_config(_write_config(tmp_path, """
+default_provider = "x"
+[providers.x]
+base_url = "http://x/v1"
+default_model = "m1"
+"""))
+        assert cfg.screen.cloud_apps == ()
+        assert cfg.screen.cloud_provider == "opencode-go"
+        assert cfg.screen.cloud_vision_model == "hy4-flash-free"
+
+    def test_cloud_apps_parsed_and_explicit_values_accepted(self, tmp_path):
+        cfg = load_config(_write_config(tmp_path, """
+default_provider = "x"
+[providers.x]
+base_url = "http://x/v1"
+default_model = "m1"
+[screen]
+cloud_apps = ["minecraft", "steam", "fortnite"]
+cloud_provider = "x"
+cloud_vision_model = "some-free-vision"
+"""))
+        assert cfg.screen.cloud_apps == ("minecraft", "steam", "fortnite")
+        assert cfg.screen.cloud_provider == "x"
+        assert cfg.screen.cloud_vision_model == "some-free-vision"
+
+    @pytest.mark.parametrize("block", [
+        '[screen]\ncloud_apps = "minecraft"',
+        "[screen]\ncloud_apps = [1, \"minecraft\"]",
+    ])
+    def test_rejects_bad_cloud_apps_like_sensitive(self, tmp_path, block):
+        cfg_path = tmp_path / "config.toml"
+        cfg_path.write_text(
+            "default_provider = \"x\"\n[providers.x]\n"
+            "base_url = \"http://x/v1\"\ndefault_model = \"m1\"\n"
+            + block)
+        with pytest.raises(ConfigError, match="cloud_apps"):
+            load_config(cfg_path)
+
+    def test_unknown_cloud_provider_rejected(self, tmp_path):
+        """T6: cloud_provider must name an existing provider."""
+        cfg_path = tmp_path / "config.toml"
+        cfg_path.write_text(
+            "default_provider = \"x\"\n[providers.x]\n"
+            "base_url = \"http://x/v1\"\ndefault_model = \"m1\"\n"
+            "[screen]\ncloud_provider = \"nope\"")
+        with pytest.raises(ConfigError,
+                           match="provider 'nope' is not defined"):
+            load_config(cfg_path)
+
+    def test_cloud_route_needs_an_existing_provider(self, tmp_path):
+        """cloud_apps configured → the effective cloud_provider (the
+        default opencode-go unless named) must exist, ConfigError."""
+        cfg_path = tmp_path / "config.toml"
+        cfg_path.write_text(
+            "default_provider = \"x\"\n[providers.x]\n"
+            "base_url = \"http://x/v1\"\ndefault_model = \"m1\"\n"
+            "[screen]\ncloud_apps = [\"minecraft\"]")
+        with pytest.raises(ConfigError, match="opencode-go"):
+            load_config(cfg_path)
+
+    def test_non_string_cloud_vision_model_rejected(self, tmp_path):
+        cfg_path = tmp_path / "config.toml"
+        cfg_path.write_text(
+            "default_provider = \"x\"\n[providers.x]\n"
+            "base_url = \"http://x/v1\"\ndefault_model = \"m1\"\n"
+            "[screen]\ncloud_vision_model = 42")
+        with pytest.raises(ConfigError, match="cloud_vision_model must be "
+                                               "a string"):
+            load_config(cfg_path)
+
+    def test_template_ships_cloud_keys_with_catalog_model(self):
+        """T6: the template documents the three keys; the model comes
+        from the live OpenCode catalog verified in spec log L17."""
+        import tomllib
+        from ana.config import CONFIG_TEMPLATE
+
+        screen = tomllib.loads(CONFIG_TEMPLATE)["screen"]
+        assert screen["sensitive_apps"] == []
+        assert screen["cloud_apps"] == []
+        assert screen["cloud_provider"] == "opencode-go"
+        assert screen["cloud_vision_model"] == "hy4-flash-free"
+
     def test_opencode_key_stays_env_only_in_template(self):
         """T4: no secret material in the repo — key comes from the env."""
         import re
