@@ -78,6 +78,13 @@ keep_alive = "1h"
 # 256 ≈ 8s but can answer EMPTY (thinking eats the budget); 1024 ≈ 9s
 # with complete thinking; unset ≈ 18s. Remove the line to disable.
 vision_max_tokens = 1024
+
+# Screen context (Umbriel/Wayland): app ids checked BEFORE every /screen
+# capture; a confidently identified sensitive app is captured only for
+# LOCAL Ollama analysis, never sent elsewhere. Empty on purpose — add
+# the app ids you consider sensitive yourself.
+[screen]
+sensitive_apps = []
 '''
 
 
@@ -106,10 +113,18 @@ class Provider:
 
 
 @dataclass(frozen=True)
+class ScreenConfig:
+    """[screen] — stage-1 screen context policy (spec T1/T2): app ids
+    checked before every capture; empty by default (the user's list)."""
+    sensitive_apps: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class Config:
     default_provider: str
     providers: dict[str, Provider] = field(default_factory=dict)
     system_prompt: str = ""
+    screen: ScreenConfig = field(default_factory=ScreenConfig)
 
     def provider(self, name: str | None = None) -> Provider:
         key = name or self.default_provider
@@ -157,7 +172,8 @@ def load_config(path: str | Path) -> Config:
     except tomllib.TOMLDecodeError as exc:
         raise ConfigError(f"invalid TOML in {path}: {exc}") from exc
 
-    known_top = {"default_provider", "providers", "system_prompt"}
+    known_top = {"default_provider", "providers", "system_prompt",
+                 "screen"}
     unknown = sorted(set(data) - known_top)
     if unknown:
         raise ConfigError(
@@ -191,10 +207,24 @@ def load_config(path: str | Path) -> Config:
             vision_max_tokens=int(max_tokens) if max_tokens else None,
         )
 
+    screen_block = data.get("screen", {})
+    if not isinstance(screen_block, dict):
+        raise ConfigError(f"{path}: [screen] must be a table")
+    bad_screen = sorted(set(screen_block) - {"sensitive_apps"})
+    if bad_screen:
+        raise ConfigError(
+            f"{path}: unknown keys in [screen]: {', '.join(bad_screen)}")
+    raw_apps = screen_block.get("sensitive_apps", [])
+    if (not isinstance(raw_apps, list)
+            or any(not isinstance(a, str) for a in raw_apps)):
+        raise ConfigError(
+            f"{path}: [screen].sensitive_apps must be a list of strings")
+
     cfg = Config(
         default_provider=default_provider,
         providers=providers,
         system_prompt=str(data.get("system_prompt", "")),
+        screen=ScreenConfig(sensitive_apps=tuple(raw_apps)),
     )
     cfg.provider()  # validates default_provider exists
     return cfg

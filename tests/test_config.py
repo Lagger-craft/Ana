@@ -73,6 +73,64 @@ class TestLoad:
             load_config(cfg_path)
 
 
+class TestScreenConfig:
+    """[screen] section: accepted with a list of app ids, empty by
+    default (spec S1/S3 — the list is the user's to populate)."""
+
+    def test_screen_section_accepted_with_sensitive_apps(self, tmp_path):
+        cfg = load_config(_write_config(tmp_path, """
+default_provider = "x"
+[providers.x]
+base_url = "http://x/v1"
+default_model = "m1"
+[screen]
+sensitive_apps = ["org.secret.app", "kitty"]
+"""))
+        assert cfg.screen.sensitive_apps == ("org.secret.app", "kitty")
+
+    def test_screen_defaults_to_empty(self, tmp_path):
+        cfg = load_config(_write_config(tmp_path, """
+default_provider = "x"
+[providers.x]
+base_url = "http://x/v1"
+default_model = "m1"
+"""))
+        assert cfg.screen.sensitive_apps == ()
+
+    def test_template_ships_empty_sensitive_apps(self):
+        import tomllib
+        from ana.config import CONFIG_TEMPLATE
+
+        data = tomllib.loads(CONFIG_TEMPLATE)
+        assert data["screen"]["sensitive_apps"] == []
+
+    @pytest.mark.parametrize("block, needle", [
+        ("[screen]\nsensitive_apps = \"kitty\"", "sensitive_apps"),
+        ("[screen]\nsensitive_apps = [1, \"kitty\"]", "sensitive_apps"),
+        ("[screen]\nsensitive_apps = []\nnot_a_key = 1", "not_a_key"),
+    ])
+    def test_rejects_bad_screen_values(self, tmp_path, block, needle):
+        cfg_path = tmp_path / "config.toml"
+        cfg_path.write_text(
+            "default_provider = \"x\"\n[providers.x]\n"
+            "base_url = \"http://x/v1\"\ndefault_model = \"m1\"\n"
+            + block)
+        with pytest.raises(ConfigError, match=needle):
+            load_config(cfg_path)
+
+    def test_opencode_key_stays_env_only_in_template(self):
+        """T4: no secret material in the repo — key comes from the env."""
+        import re
+        import tomllib
+        from ana.config import CONFIG_TEMPLATE
+
+        oc = tomllib.loads(CONFIG_TEMPLATE)["providers"]["opencode-go"]
+        assert oc["api_key_env"] == "OPENCODE_API_KEY"
+        assert "api_key" not in oc
+        # only the `oc_sk_...` placeholder in a comment, never a real key
+        assert re.search(r"oc_sk_[A-Za-z0-9]", CONFIG_TEMPLATE) is None
+
+
 class TestApiKey:
     def test_resolve_key_from_env(self, tmp_path, monkeypatch):
         monkeypatch.setenv("TEST_API_KEY", "sk-secret")
