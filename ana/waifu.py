@@ -6,6 +6,7 @@ a FIFO:
 
     {"type": "state", "state": "talk"}   -> avatar mouth states
     {"type": "say",   "text": "..."}     -> subtitle line
+    {"type": "mood",  "mood": "happy"}  -> mood label/pose (S2)
 
 Assets: ~/.local/share/ana/waifu/{idle,talk,blink}.png (1k px, with
 transparency); $ANA_WAIFU_DIR overrides. Sources for packs are in the
@@ -20,7 +21,10 @@ import re
 from enum import Enum
 from pathlib import Path
 
-__all__ = ["WaifuState", "parse_event", "resolve_asset", "waifu_dir"]
+__all__ = ["WaifuState", "MOOD_NAMES", "parse_event", "parse_mood",
+           "resolve_asset", "resolve_mood_asset", "waifu_dir"]
+
+MOOD_NAMES = ("neutral", "happy", "curious", "alert", "sleepy")
 
 
 class WaifuState(Enum):
@@ -71,6 +75,34 @@ def waifu_file(state: str) -> Path:
         if candidate.exists():
             return candidate
     raise FileNotFoundError(f"no {state}.* under {root}")
+
+
+def resolve_mood_asset(mood: str) -> Path | None:
+    """First existing <mood>.{png,webp,gif} under the waifu dir, else None.
+
+    Same suffix order and dir seam as waifu_file; no assets are shipped.
+    """
+    try:
+        return waifu_file(mood)
+    except FileNotFoundError:
+        return None
+
+
+def parse_mood(line: str) -> str | None:
+    """Mood name from a valid mood event; None for anything else.
+
+    Never raises: garbage JSON, other event types and unknown moods are
+    simply not mood events. parse_event stays untouched (state/say/quit).
+    """
+    try:
+        event = json.loads(line)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(event, dict) or event.get("type") != "mood":
+        return None
+    mood = event.get("mood")
+    return (mood if isinstance(mood, str) and mood in MOOD_NAMES
+            else None)
 
 
 def parse_event(line: str) -> "tuple[str | None, str | None]":

@@ -7,7 +7,8 @@ import pytest
 from ana.client import ProviderError
 from ana.cli import run_repl
 from ana.config import write_template
-from ana.waifu import parse_event, resolve_asset, WaifuState
+from ana.waifu import (parse_event, parse_mood, resolve_asset,
+                       resolve_mood_asset, WaifuState)
 
 
 class TestEventParsing:
@@ -39,6 +40,36 @@ class TestEventParsing:
         assert subtitle is None
 
 
+class TestMoodParsing:
+    @pytest.mark.parametrize("mood", [
+        "neutral", "happy", "curious", "alert", "sleepy",
+    ])
+    def test_known_mood_event_returns_name(self, mood):
+        assert parse_mood(json.dumps({"type": "mood", "mood": mood})) == mood
+
+    @pytest.mark.parametrize("line", [
+        '{"type": "mood", "mood": "grumpy"}',
+        '{"type": "mood", "mood": "HAPPY"}',
+        '{"type": "mood", "mood": 7}',
+        '{"type": "mood"}',
+        '{"type": "state", "state": "talk", "mood": "happy"}',
+        '{"type": "say", "text": "hola", "mood": "happy"}',
+        '{"type": "quit"}',
+        "not json at all",
+        "[1, 2, 3]",
+        "",
+    ])
+    def test_non_mood_lines_return_none(self, line):
+        assert parse_mood(line) is None
+
+    def test_parse_event_keeps_its_state_say_quit_contract(self):
+        # the new mood field/event must not change parse_event's 2-tuple
+        assert parse_event('{"type": "state", "state": "talk"}') == ("talk", None)
+        assert parse_event('{"type": "say", "text": "hola"}') == (None, "hola")
+        assert parse_event('{"type": "quit"}') == ("quit", None)
+        assert parse_event('{"type": "mood", "mood": "happy"}') == (None, None)
+
+
 class TestStateFallback:
     def test_unknown_name_falls_back_to_idle(self):
         assert WaifuState.coerce("dormir") is WaifuState.IDLE
@@ -68,6 +99,35 @@ class TestAssets:
         monkeypatch.setattr("ana.waifu._WAIFU_DIR", None)
         monkeypatch.setenv("ANA_WAIFU_DIR", str(env_dir))
         assert resolve_asset("blink") == env_dir / "blink.png"
+
+
+class TestMoodAssets:
+    def test_present_mood_asset_with_dir_seam(self, tmp_path, monkeypatch):
+        monkeypatch.setattr("ana.waifu._WAIFU_DIR", tmp_path)
+        (tmp_path / "happy.png").write_bytes(b"png")
+        assert resolve_mood_asset("happy") == tmp_path / "happy.png"
+
+    def test_suffix_order_matches_state_assets(self, tmp_path, monkeypatch):
+        monkeypatch.setattr("ana.waifu._WAIFU_DIR", tmp_path)
+        (tmp_path / "curious.gif").write_bytes(b"gif")
+        (tmp_path / "curious.webp").write_bytes(b"webp")
+        (tmp_path / "alert.gif").write_bytes(b"gif")
+        (tmp_path / "alert.png").write_bytes(b"png")
+        assert resolve_mood_asset("curious") == tmp_path / "curious.webp"
+        assert resolve_mood_asset("alert") == tmp_path / "alert.png"
+
+    def test_absent_mood_asset_is_none(self, tmp_path, monkeypatch):
+        monkeypatch.setattr("ana.waifu._WAIFU_DIR", tmp_path)
+        assert resolve_mood_asset("sleepy") is None
+        assert resolve_mood_asset("unknown") is None
+
+    def test_env_dir_seam_is_honored(self, tmp_path, monkeypatch):
+        env_dir = tmp_path / "custom"
+        env_dir.mkdir()
+        (env_dir / "alert.webp").write_bytes(b"webp")
+        monkeypatch.setattr("ana.waifu._WAIFU_DIR", None)
+        monkeypatch.setenv("ANA_WAIFU_DIR", str(env_dir))
+        assert resolve_mood_asset("alert") == env_dir / "alert.webp"
 
 
 # ------------------------------------------------ monitor choice (S14)

@@ -7,6 +7,7 @@ applies them through ana.waifu.parse_event / WaifuState.coerce:
 
     {"type": "state", "state": "talk"}   avatar mouth state
     {"type": "say",   "text": "..."}     subtitle line
+    {"type": "mood",  "mood": "happy"}  mood label/pose (S2)
     {"type": "quit"}                     exit
 
 Missing avatar PNGs degrade to a numbered placeholder (so the window is
@@ -21,7 +22,8 @@ import sys
 
 from .waifu import (avatar_size, blink_params, choose_monitor,
                     DEFAULT_AVOID_MONITOR, fade_steps, parse_event,
-                    resolve_asset, WaifuState, waifu_dir)
+                    parse_mood, resolve_asset, resolve_mood_asset,
+                    WaifuState, waifu_dir)
 
 def _placeholder(name: str) -> bytes:
     """A plain rounded rect with the state name, so tests without art
@@ -37,26 +39,31 @@ def _placeholder(name: str) -> bytes:
 def read_events_forever(apply=None, stream=None):
     """Blocking event loop: one JSON line per event, EOF quits.
 
-    `apply(state, subtitle)` receives the parsed pair (Pure logic seam:
-    tests drive it without GTK.) Returns True when events were consumed
-    (None on clean EOF also means we are done).
+    `apply(state, subtitle, mood)` receives the parsed values (pure seam:
+    tests drive it without GTK). `mood` is None until a valid mood event
+    arrives and stays at the last known mood afterwards; mood events do
+    not change state or subtitle. Returns WaifuState.IDLE on quit/EOF.
     """
     stream = stream if stream is not None else sys.stdin
     state = WaifuState.IDLE
     subtitle = ""
+    mood = None
     for line in stream:
         line = line.strip()
         if not line:
             continue
         if line == '{"type": "quit"}':
             return WaifuState.IDLE
+        new_mood = parse_mood(line)
+        if new_mood is not None:
+            mood = new_mood
         new_state, new_subtitle = parse_event(line)
         if new_state is not None:
             state = WaifuState.coerce(new_state)
         if new_subtitle is not None:
             subtitle = new_subtitle
         if apply is not None:
-            apply(state.value, subtitle)
+            apply(state.value, subtitle, mood)
     return WaifuState.IDLE
 
 
@@ -168,7 +175,11 @@ def run_overlay() -> int:
     provider = Gtk.CssProvider()
     provider.load_from_string(
         "window { background: transparent; } "
-        "window > box { background: transparent; }")
+        "window > box { background: transparent; } "
+        "mood-happy{color:#b8bb26} "
+        "mood-curious{color:#83a598} "
+        "mood-alert{color:#fb4934} "
+        "mood-sleepy{color:#928374}")
     Gtk.StyleContext.add_provider_for_display(
         Gdk.Display.get_default(), provider,
         Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
@@ -233,19 +244,42 @@ def run_overlay() -> int:
     # blinks while idle and always restores THIS state (never a stale
     # idle while Ana is talking)
     state_holder = [WaifuState.IDLE.value]
+    mood_holder = [None]   # last known mood; None = not set yet
+    mood_class_holder = [None]   # css class currently on the label
 
-    def apply(state_name: str, text: str | None) -> None:
+    def current_asset(state_name: str):
+        """Mood pose only for idle; talk/blink keep the state avatar."""
+        if state_name == WaifuState.IDLE.value and mood_holder[0] is not None:
+            mood_png = resolve_mood_asset(mood_holder[0])
+            if mood_png is not None:
+                return mood_png
+        return resolve_asset(state_name)
+
+    def apply(state_name: str, text: str | None,
+              mood: str | None = None) -> None:
+        if mood is not None:
+            mood_holder[0] = mood
+            wanted = None if mood == "neutral" else f"mood-{mood}"
+            if mood_class_holder[0] != wanted:
+                if mood_class_holder[0] is not None:
+                    subtitle.remove_css_class(mood_class_holder[0])
+                if wanted is not None:
+                    subtitle.add_css_class(wanted)
+                mood_class_holder[0] = wanted
         if text is not None:
             subtitle.set_text(text)
         if not state_name:
-            # subtitle-only event (say): never touch the avatar — the
-            # old code fell into placeholder_file("") and flashed a gray
-            # box over the current frame on every reply
-            _dbg("say: subtitle only, avatar untouched")
-            return
+            if mood is None:
+                # subtitle-only event (say): never touch the avatar — the
+                # old code fell into placeholder_file("") and flashed a
+                # gray box over the current frame on every reply
+                _dbg("say: subtitle only, avatar untouched")
+                return
+            # mood-only event from the FIFO: refresh the current frame
+            state_name = state_holder[0]
         state_holder[0] = state_name
-        png = resolve_asset(state_name)
-        _dbg("apply state=%s -> %s", state_name, png)
+        png = current_asset(state_name)
+        _dbg("apply state=%s mood=%s -> %s", state_name, mood_holder[0], png)
         avatar.set_from_file(str(png) if png is not None
                              else placeholder_file(state_name))
 
@@ -267,9 +301,25 @@ def run_overlay() -> int:
     import threading
     from gi.repository import GLib
 
-    def map_apply(state_name: str, text):
+    def map_apply(state_name: str, text, mood: str | None = None):
         """Thread-safe apply: the widgets update on the GTK main loop."""
-        GLib.idle_add(apply, state_name, text)
+        GLib.idle_add(apply, state_name, text, mood)
+
+    def stop_window():
+        window.destroy()
+        _loop.quit()   # destroy alone leaves the invisible loop running
+        return False
+
+    def stdin_reader():
+        """stdin path: same pure loop as the tests, marshalled to GTK."""
+        def lines():
+            for line in sys.stdin:
+                if parse_event(line.strip())[0] == "quit":
+                    GLib.idle_add(stop_window)
+                    return
+                yield line
+
+        read_events_forever(apply=map_apply, stream=lines())
 
     def fifo_reader():
         """FIFO loop (blocks only off the loop).
@@ -314,16 +364,16 @@ def run_overlay() -> int:
                     text = line.decode("utf-8", "replace").strip()
                     if text:
                         state_name, subtitle = parse_event(text)
+                        mood_name = parse_mood(text)
                         if state_name == "quit":
-                            GLib.idle_add(window.destroy)
-                            # destroy() alone never stops _loop.run(): the
-                            # process would linger invisibly after quit
-                            GLib.idle_add(lambda: (_loop.quit(), False)[1])
+                            GLib.idle_add(stop_window)
                             return
                         if state_name is not None:
-                            map_apply(state_name, subtitle)
+                            map_apply(state_name, subtitle, mood_name)
                         elif subtitle is not None:
-                            map_apply("", subtitle)
+                            map_apply("", subtitle, mood_name)
+                        elif mood_name is not None:
+                            map_apply("", None, mood_name)
             os.close(fd)
             time.sleep(0.5)   # reopen for the next producing session
 
@@ -338,14 +388,14 @@ def run_overlay() -> int:
             _dbg("blink skipped: state=%s", state_holder[0])
             return True
         blink = resolve_asset("blink")
-        fallback = resolve_asset("idle")
+        fallback = current_asset(state_holder[0])
         shown = str(blink) if blink is not None else (
             str(fallback) if fallback is not None
             else placeholder_file("idle"))
         avatar.set_from_file(shown)
 
         def _back():
-            state_now = str(resolve_asset(state_holder[0]) or "")
+            state_now = str(current_asset(state_holder[0]) or "")
             if state_now:
                 avatar.set_from_file(state_now)
             else:
@@ -367,7 +417,8 @@ def run_overlay() -> int:
 
     _loop = GLib.MainLoop()
     threading.Thread(target=fifo_reader, daemon=True).start()
-    _dbg("fifo reader started; presenting")
+    threading.Thread(target=stdin_reader, daemon=True).start()
+    _dbg("fifo and stdin readers started; presenting")
     window.present()
     _loop.run()
     return 0
