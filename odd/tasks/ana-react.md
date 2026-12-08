@@ -239,3 +239,21 @@ Decisiones del usuario (ask_user_question, ambas "recomendado"):
   18:33:08 → notificación de Ana ≤3s; a los 25s (debounce vencido) sigue
   en 1 → anti-bucle confirmado (filtro de app "ana" en run_watch).
   Resultado: T7 smoke (a) COMPLETADO; quedan commits y assess RDD.
+- L9 (cierre review RDD): lineage `review-e7113e2e00f2d4ee` **APROBADA**
+  (consent del usuario binding 6f24257d, tier high, 4 lentes, budget 200).
+  El reviewer `hy4-flash` causó 2 admisiones rechazadas por payloads mal
+  formateados (faltaban evidence_class/causal_disposition y
+  id/lens/location/severity/claim) → cada STATUS reofreció el slot y el
+  run nuevo entró. Hallazgo bloqueante **R4-1** (CRITICAL: LLM síncrono
+  en el loop del watch) → corrección **cdf6ac2** (`_llm_line` con
+  `llm_timeout` en hilo daemon + worker de reacciones en run_watch;
+  4 tests nuevos, suite **613 passed**) → validador dirigido admitió →
+  approved → acknowledge (authority burned, entrega = política repo
+  normal). R4-2 (fullscreen suprimía el FIFO) quedó **refutado**.
+  13 advisory findings no bloqueantes quedan como follow-ups: minutos
+  descartados en quiet_hours (R2-1/R3-4), orden noop-vs-llm (R2-2),
+  R2-3 = falso positivo (fullscreen hace `continue`, no llega a
+  pick_reaction), flags globales --llm/--no-fallback (R2-4), estado
+  estático del log (R2-5), stdin post-quit (R3-1), primer dir sysfs para
+  capacity (R3-2), quotes escapadas en el parser (R3-3), nargs absorbe
+  flags (R3-5), apply_monitor sin try en enumeración (R4-3).
