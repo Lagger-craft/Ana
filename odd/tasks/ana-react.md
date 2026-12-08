@@ -137,6 +137,54 @@ Decisiones del usuario (ask_user_question, ambas "recomendado"):
   → línea/mood en el FIFO (o `notify-send -a Ana` de fallback sin overlay);
   `ana react "prueba"` idem; notificación propia de Ana NO genera reacción.
 
+- L7 (requisito nuevo del usuario, verbatim): "Una duda y esta nueva
+  integracion tiene en cuenta el modo fullscreen de los juegos? ya que
+  gran parte de las notificaciones no se muestran y lo mas probable que
+  estas no se vean, que esta bien. Pero no se vera a la waifu, que eso si
+  se debe de ver. Solo que no debe de poder interactuar, asi evito que
+  perjudique en mitad de partida." Decisiones (ask_user_question):
+  detección = "Cualquier fullscreen" (sin lista de apps); supresión =
+  "Solo sin avisos de escritorio" (la línea SÍ va al subtítulo);
+  waifu = "Encima del juego, mismo monitor" (re-anclaje en runtime).
+- L8 (evidencia): sesión actual = Umbriel (XDG_CURRENT_DESKTOP=umbriel,
+  no KWin); `umbriel windows --json` expone por ventana `fullscreen`,
+  `output`, `visible`, `focused` (verificado en vivo: Fortnite fullscreen
+  en DP-1). gtk4-layer-shell gir: `set_monitor` sobre ventana mapeada la
+  remapea → re-anclaje en runtime soportado. Spec nueva: S8, task T8.
+
+### S8 — modo fullscreen (amenda S5; decisiones L7)
+
+- Detección: **cualquier ventana fullscreen** (sin lista de apps),
+  vía `umbriel windows --json`: hay fullscreen si alguna ventana
+  `visible` tiene `fullscreen: true` (prioridad la `focused`); `output`
+  = el conector de esa ventana. Si `umbriel` no existe o falla → sin
+  detección y comportamiento actual (fail closed, igual que screen.py).
+- `FullscreenSource` (poll, intervalo por defecto 2s, edge-triggered):
+  emite `{"kind":"fullscreen","active":bool,"output":conector|None}`
+  SOLO en cambios de estado. `query_fullscreen()` → `(bool, output|None)`
+  para el one-shot (consulta fresca en proceso aparte).
+- Supresión: con fullscreen activo el Reactor NO usa el fallback
+  `notify-send` (status `noop` si no hay overlay); la línea SÍ va al
+  FIFO (`mood` + `say`) si hay overlay escuchando. `ana react` consulta
+  `query_fullscreen()` en vivo. Todo lo demás (quiet, debounce, mood
+  ticker) sigue igual.
+- Overlay: nuevo evento `{"type":"monitor","monitor":"<conector>"}`
+  con `""` = restaurar la selección inicial (regla avoid-DP-1);
+  `parse_monitor(line) -> str|None` en waifu.py (contrato tipo
+  `parse_mood`; estado/say/quit sin cambios). El overlay aplica con
+  `Gtk4LayerShell.set_monitor` en runtime (gir lo permite) y no hace
+  nada si el conector ya es el actual.
+- run_watch: el evento fullscreen → (a) actualiza el estado compartido
+  del proceso, (b) reenvía el evento `monitor` al overlay (conector al
+  entrar, `""` al salir) con el seam `send` inyectable.
+- Tests: `parse_monitor` (conector, restore, garbage, sin romper
+  parse_event); `FullscreenSource.poll` (cambio, sin cambio, umbriel
+  falla → sin eventos); Reactor con fullscreen (sin notify, línea al
+  FIFO; sin overlay → noop); run_watch reenvía monitor; CLI one-shot
+  con fullscreen mockeado.
+- README: nota del modo fullscreen (detección solo bajo Umbriel;
+  otras sesiones quedan como hoy).
+
 ## Tasks
 
 | ID | Spec | Route | Commit |
@@ -148,6 +196,7 @@ Decisiones del usuario (ask_user_question, ambas "recomendado"):
 | T5 | S6 | inline: `ana/cli.py`, `tests/test_cli.py` | 3cd79d8 |
 | T6 | S6 | inline: `README.md` | 3cd79d8 |
 | T7 | S7 | inline: suite + smoke E2E + commits en `feat/ana-react` | 70727a1 (doc) |
+| T8 | S8 | writer: `ana/react.py`, `ana/waifu.py`, `ana/overlay.py`, `README.md`, `tests/test_react.py`, `tests/test_waifu.py`, `tests/test_overlay_lib.py` | 295852a |
 
 ## Log
 
