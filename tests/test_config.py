@@ -292,3 +292,103 @@ default_model = "m1"
         ollama = data["providers"]["ollama"]
         assert ollama.get("keep_alive") == "1h"
         assert ollama.get("vision_max_tokens") == 1024
+
+
+class TestReactConfig:
+    """[react] section (S4): desktop reactions for `ana watch`."""
+
+    def test_react_defaults_when_absent(self, tmp_path):
+        cfg = load_config(_write_config(tmp_path, """
+default_provider = "x"
+[providers.x]
+base_url = "http://x/v1"
+default_model = "m1"
+"""))
+        assert cfg.react.enabled is True
+        assert cfg.react.quiet == (0, 0)
+        assert cfg.react.min_interval_seconds == 20
+        assert cfg.react.llm is False
+        assert cfg.react.fallback_notify is True
+
+    def test_react_block_parsed(self, tmp_path):
+        cfg = load_config(_write_config(tmp_path, """
+default_provider = "x"
+[providers.x]
+base_url = "http://x/v1"
+default_model = "m1"
+[react]
+enabled = false
+quiet_hours = "22:00-08:00"
+min_interval_seconds = 5
+llm = true
+fallback_notify = false
+"""))
+        assert cfg.react.enabled is False
+        assert cfg.react.quiet == (22, 8)   # wraps midnight
+        assert cfg.react.min_interval_seconds == 5
+        assert cfg.react.llm is True
+        assert cfg.react.fallback_notify is False
+
+    def test_unknown_react_key_rejected(self, tmp_path):
+        cfg_path = _write_config(tmp_path, """
+default_provider = "x"
+[providers.x]
+base_url = "http://x/v1"
+default_model = "m1"
+[react]
+not_a_key = 1
+""")
+        with pytest.raises(ConfigError, match="not_a_key"):
+            load_config(cfg_path)
+
+    @pytest.mark.parametrize("block, needle", [
+        ('[react]\nenabled = "yes"', r"enabled must be a boolean"),
+        ("[react]\nllm = 1", r"llm must be a boolean"),
+        ('[react]\nmin_interval_seconds = "20"',
+         r"min_interval_seconds must be"),
+        ("[react]\nmin_interval_seconds = -1",
+         r"min_interval_seconds must be"),
+        ('[react]\nfallback_notify = "true"',
+         r"fallback_notify must be a boolean"),
+        ('[react]\nquiet_hours = 42', r"quiet_hours must be a string"),
+    ])
+    def test_rejects_bad_react_values(self, tmp_path, block, needle):
+        cfg_path = tmp_path / "config.toml"
+        cfg_path.write_text(
+            "default_provider = \"x\"\n[providers.x]\n"
+            "base_url = \"http://x/v1\"\ndefault_model = \"m1\"\n"
+            + block)
+        with pytest.raises(ConfigError, match=needle):
+            load_config(cfg_path)
+
+    def test_bad_quiet_format_rejected(self, tmp_path):
+        cfg_path = _write_config(tmp_path, """
+default_provider = "x"
+[providers.x]
+base_url = "http://x/v1"
+default_model = "m1"
+[react]
+quiet_hours = "25:00-08:00"
+""")
+        with pytest.raises(ConfigError, match="quiet_hours"):
+            load_config(cfg_path)
+
+    def test_template_ships_commented_react_defaults(self):
+        """S4: the ana init template documents [react] commented out;
+        loading it keeps the defaults."""
+        from ana.config import CONFIG_TEMPLATE
+
+        assert "# [react]" in CONFIG_TEMPLATE
+        for line in ("# enabled = true",
+                     '# quiet_hours = ""',
+                     "# min_interval_seconds = 20",
+                     "# llm = false",
+                     "# fallback_notify = true"):
+            assert line in CONFIG_TEMPLATE, f"missing {line!r}"
+
+    def test_template_loads_with_react_defaults(self, tmp_path):
+        target = tmp_path / "config.toml"
+        write_template(target)
+        cfg = load_config(target)
+        assert cfg.react.enabled is True
+        assert cfg.react.quiet == (0, 0)

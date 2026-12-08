@@ -12,6 +12,10 @@ import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
+# config → mood is a one-way, pure dependency (mood imports nothing
+# from ana): quiet_hours validation shares the runtime parser.
+from .mood import parse_quiet
+
 VALID_API_STYLES = ("chat", "anthropic")
 
 CONFIG_TEMPLATE = '''\
@@ -98,11 +102,36 @@ cloud_apps = []
 # webp+gif, 1,048,576 ctx, free tier.
 cloud_provider = "opencode-go"
 cloud_vision_model = "hy4-flash-free"
+
+# Desktop reactions (`ana watch` / `ana react`, S4): the waifu reacts to
+# notifications and battery. Nothing leaves the machine with llm = false.
+# Uncomment the table and the keys you want to change from the defaults.
+# [react]
+# enabled = true             # false: `ana watch` exits without watching
+# quiet_hours = ""           # "22:00-08:00" silences reactions (wraps midnight)
+# min_interval_seconds = 20  # debounce between reactions
+# llm = false                # opt-in: events become model turns (privacy)
+# fallback_notify = true     # notify-send when no overlay is listening
 '''
 
 
 class ConfigError(Exception):
     """Raised when configuration is missing or invalid."""
+
+
+@dataclass(frozen=True)
+class ReactConfig:
+    """[react] — desktop reactions for `ana watch` (spec S4).
+
+    ``quiet`` is the tuple parsed from ``quiet_hours`` by
+    ``mood.parse_quiet`` (``(0, 0)`` = no quiet window). ``llm`` is
+    opt-in: with it off, event text never leaves the machine.
+    """
+    enabled: bool = True
+    quiet: tuple[int, int] = (0, 0)
+    min_interval_seconds: int = 20
+    llm: bool = False
+    fallback_notify: bool = True
 
 
 @dataclass(frozen=True)
@@ -149,6 +178,7 @@ class Config:
     providers: dict[str, Provider] = field(default_factory=dict)
     system_prompt: str = ""
     screen: ScreenConfig = field(default_factory=ScreenConfig)
+    react: ReactConfig = field(default_factory=ReactConfig)
 
     def provider(self, name: str | None = None) -> Provider:
         key = name or self.default_provider
@@ -197,7 +227,7 @@ def load_config(path: str | Path) -> Config:
         raise ConfigError(f"invalid TOML in {path}: {exc}") from exc
 
     known_top = {"default_provider", "providers", "system_prompt",
-                 "screen"}
+                 "screen", "react"}
     unknown = sorted(set(data) - known_top)
     if unknown:
         raise ConfigError(
@@ -261,6 +291,42 @@ def load_config(path: str | Path) -> Config:
         if not isinstance(value, str):
             raise ConfigError(f"{path}: [screen].{key} must be a string")
 
+    react_block = data.get("react", {})
+    if not isinstance(react_block, dict):
+        raise ConfigError(f"{path}: [react] must be a table")
+    known_react = {"enabled", "quiet_hours", "min_interval_seconds",
+                   "llm", "fallback_notify"}
+    bad_react = sorted(set(react_block) - known_react)
+    if bad_react:
+        raise ConfigError(
+            f"{path}: unknown keys in [react]: {', '.join(bad_react)}")
+
+    def _react_bool(key: str, default: bool) -> bool:
+        value = react_block.get(key, default)
+        if not isinstance(value, bool):
+            raise ConfigError(
+                f"{path}: [react].{key} must be a boolean, got "
+                f"{value!r}")
+        return value
+
+    raw_interval = react_block.get("min_interval_seconds", 20)
+    if (not isinstance(raw_interval, int)
+            or isinstance(raw_interval, bool)
+            or raw_interval < 0):
+        raise ConfigError(
+            f"{path}: [react].min_interval_seconds must be a "
+            f"non-negative integer, got {raw_interval!r}")
+    quiet_spec = react_block.get("quiet_hours", "")
+    if not isinstance(quiet_spec, str):
+        raise ConfigError(
+            f"{path}: [react].quiet_hours must be a string, got "
+            f"{quiet_spec!r}")
+    try:
+        quiet = parse_quiet(quiet_spec)
+    except ValueError as exc:
+        raise ConfigError(
+            f"{path}: [react].quiet_hours: {exc}") from exc
+
     cfg = Config(
         default_provider=default_provider,
         providers=providers,
@@ -270,6 +336,12 @@ def load_config(path: str | Path) -> Config:
             cloud_apps=tuple(raw_cloud),
             cloud_provider=cloud_provider,
             cloud_vision_model=cloud_model),
+        react=ReactConfig(
+            enabled=_react_bool("enabled", True),
+            quiet=quiet,
+            min_interval_seconds=raw_interval,
+            llm=_react_bool("llm", False),
+            fallback_notify=_react_bool("fallback_notify", True)),
     )
     cfg.provider()  # validates default_provider exists
     if "cloud_provider" in screen_block or raw_cloud:
