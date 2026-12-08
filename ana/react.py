@@ -54,6 +54,11 @@ REACT_SYSTEM = (
     "oraciones de habla natural en español, sin markdown, sin emojis y "
     "sin listas.")
 
+# R4-1: an opted-in LLM reaction must never stall its caller (the
+# single watch queue loop) for the provider's full timeout — the call
+# runs on a daemon thread and the caller waits at most this long.
+LLM_REACTION_TIMEOUT = 10.0
+
 
 @dataclass(frozen=True)
 class Reaction:
@@ -392,7 +397,8 @@ class Reactor:
 
     def __init__(self, cfg: Config, *, send=None, notify=None,
                  listening=None, clock=None, hour=None, llm_reply=None,
-                 capacity=None, fullscreen=None) -> None:
+                 capacity=None, fullscreen=None,
+                 llm_timeout: float | None = None) -> None:
         self.cfg = cfg
         self._send = send or waifu_send
         self._notify = notify or notify_fallback
@@ -403,6 +409,8 @@ class Reactor:
         self._capacity = capacity or read_capacity
         self._fullscreen = fullscreen if fullscreen is not None \
             else fullscreen_active
+        self._llm_timeout = (LLM_REACTION_TIMEOUT
+                             if llm_timeout is None else llm_timeout)
         self._last: float | None = None
 
     def _now_hour(self) -> int:
@@ -418,6 +426,35 @@ class Reactor:
             return bool(self._fullscreen())
         except Exception:
             return False            # a failed probe is not fullscreen
+
+    @property
+    def llm_enabled(self) -> bool:
+        """True when reactions would call the model (R4-1 routing)."""
+        return bool(self.cfg.react.llm and self._llm is not None)
+
+    def _llm_line(self, prompt: str, fallback: str) -> str:
+        """The model's line, or the local fallback within llm_timeout.
+
+        R4-1: the provider call runs on a daemon thread, so a hung
+        provider can never stall the caller (the watch loop) longer
+        than ``llm_timeout``; the abandoned thread dies with the
+        process and is retried at most once per debounced reaction.
+        """
+        result: "queue.Queue[str | None]" = queue.Queue(maxsize=1)
+
+        def _call() -> None:
+            try:
+                result.put(self._llm(prompt))
+            except Exception:
+                result.put(None)    # resilience: local line stays
+
+        threading.Thread(target=_call, daemon=True,
+                         name="ana-react-llm").start()
+        try:
+            value = result.get(timeout=self._llm_timeout)
+        except queue.Empty:
+            return fallback         # hung provider: local line now
+        return value or fallback
 
     def react(self, kind: str, *, pct: int | None = None,
               line: str | None = None, detail: str | None = None,
@@ -453,11 +490,8 @@ class Reactor:
             else:
                 line = template
             if react_cfg.llm and self._llm is not None:
-                try:
-                    line = self._llm(describe_event(
-                        kind, detail=detail, pct=pct)) or line
-                except Exception:
-                    pass                # resilience: local line stays
+                line = self._llm_line(describe_event(
+                    kind, detail=detail, pct=pct), line)
 
         if not self._listening():
             if self._in_fullscreen():
@@ -543,6 +577,28 @@ def run_watch(cfg: Config, *, reactor: Reactor | None = None,
     old_handlers = _install_signals(stop)
     for thread in threads:
         thread.start()
+    # R4-1: with LLM reactions on, line reactions run on ONE worker
+    # thread so a hung provider never stalls fullscreen/mood handling
+    # in this loop (each call is bounded by Reactor.llm_timeout).
+    react_queue: "queue.Queue[tuple]" = queue.Queue()
+    use_worker = bool(getattr(reactor, "llm_enabled", False))
+
+    def _react_worker():
+        while not stop.is_set() or not react_queue.empty():
+            try:
+                kind, pct, detail = react_queue.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            try:
+                reactor.react(kind, pct=pct, detail=detail)
+            except Exception:
+                pass                # one failed reaction never kills watch
+
+    worker = None
+    if use_worker:
+        worker = threading.Thread(target=_react_worker, daemon=True,
+                                  name="ana-react-worker")
+        worker.start()
     try:
         while not stop.is_set() or not events.empty():
             try:
@@ -566,9 +622,16 @@ def run_watch(cfg: Config, *, reactor: Reactor | None = None,
                 elif not active:
                     sender({"type": "monitor", "monitor": ""})
                 continue
-            reactor.react(kind, pct=event.get("pct"),
-                          detail=_event_detail(event))
+            detail = _event_detail(event)
+            if use_worker and kind != "mood":
+                # mood stays inline: it never calls the model
+                react_queue.put((kind, event.get("pct"), detail))
+            else:
+                reactor.react(kind, pct=event.get("pct"),
+                              detail=detail)
     finally:
         stop.set()
+        if worker is not None:
+            worker.join(timeout=2.0)
         _restore_signals(old_handlers)
     return 0

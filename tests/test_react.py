@@ -147,7 +147,7 @@ method call time=2.0 serial=8 path=/org/freedesktop/Notifications; interface=org
 class TestReactor:
     def _reactor(self, *, listening=True, sent=None, notified=None,
                  capacity=lambda: None, llm_reply=None, fullscreen=False,
-                 **cfg_kwargs):
+                 llm_timeout=None, **cfg_kwargs):
         sent = sent if sent is not None else []
         notified = notified if notified is not None else []
         return Reactor(
@@ -160,6 +160,7 @@ class TestReactor:
             capacity=capacity,
             llm_reply=llm_reply,
             fullscreen=lambda: fullscreen,
+            llm_timeout=llm_timeout,
         ), sent, notified
 
     def test_disabled_config_does_nothing(self):
@@ -692,3 +693,117 @@ class TestRunWatchFullscreenForwarding:
                   send=sent.append)
         assert {"type": "monitor", "monitor": "DP-1"} in sent
         assert {"type": "say"} in [{"type": e["type"]} for e in sent]
+
+
+# --------------------------------------- R4-1: LLM stall correction
+
+class TestLlmBoundedCall:
+    def test_hung_llm_falls_back_within_timeout(self):
+        """R4-1: a hung provider must not stall the caller beyond
+        llm_timeout; the local line is delivered instead."""
+        import time as _time
+
+        gate = threading.Event()
+
+        def hang(prompt):
+            gate.wait(30)
+            return "tarde"
+
+        r, sent, _ = TestReactor()._reactor(
+            llm=True, llm_reply=hang, llm_timeout=0.1)
+        started = _time.monotonic()
+        try:
+            out = r.react("notification")
+        finally:
+            gate.set()
+        elapsed = _time.monotonic() - started
+        assert elapsed < 1.0, f"react stalled {elapsed:.2f}s"
+        assert out.status == "sent"
+        assert out.line and out.line != "tarde"   # local template won
+
+    def test_llm_timeout_is_configurable_and_defaulted(self):
+        from ana.react import LLM_REACTION_TIMEOUT
+
+        r, _, _ = TestReactor()._reactor(llm=True,
+                                         llm_reply=lambda p: None)
+        assert r._llm_timeout == LLM_REACTION_TIMEOUT
+        r2, _, _ = TestReactor()._reactor(llm=True,
+                                          llm_reply=lambda p: None,
+                                          llm_timeout=3)
+        assert r2._llm_timeout == 3
+
+
+class TestWatchNotBlockedByLlm:
+    def test_fullscreen_forwarding_proceeds_while_llm_hangs(self):
+        """R4-1: line reactions run on a worker when llm is on, so the
+        main loop still forwards the monitor re-anchor immediately."""
+        gate = threading.Event()
+        flags = {"llm_started": threading.Event(),
+                 "monitor": threading.Event()}
+        sent = []
+
+        def send(event):
+            sent.append(event)
+            if event.get("type") == "monitor":
+                flags["monitor"].set()
+
+        def hang(prompt):
+            flags["llm_started"].set()
+            gate.wait(30)
+            return None
+
+        class ScriptedSource:
+            def run(self, push, stop):
+                push({"kind": "command_done"})
+                if not flags["llm_started"].wait(3):
+                    stop.set()
+                    return
+                push({"kind": "fullscreen", "active": True,
+                      "output": "DP-1"})
+                if flags["monitor"].wait(3):
+                    stop.set()
+
+        cfg = _cfg(llm=True)
+        reactor = Reactor(cfg, send=send, notify=lambda line: None,
+                          listening=lambda: True, clock=FakeClock(),
+                          hour=14, llm_reply=hang, llm_timeout=30)
+        try:
+            run_watch(cfg, reactor=reactor, sources=[ScriptedSource()])
+        finally:
+            gate.set()
+        monitors = [e for e in sent if e.get("type") == "monitor"]
+        assert flags["llm_started"].is_set(), "llm never ran"
+        assert monitors and monitors[0]["monitor"] == "DP-1", \
+            "monitor event never forwarded while llm hung"
+
+    def test_mood_stays_inline_when_llm_is_on(self):
+        """Mood events never queue behind a hung llm reaction."""
+        gate = threading.Event()
+        sent = []
+
+        def send(event):
+            sent.append(event)
+            if event.get("type") == "mood" and len(sent) >= 3:
+                gate.set()   # second mood (inline) arrived
+
+        def hang(prompt):
+            gate.wait(30)
+            return None
+
+        class ScriptedSource:
+            def run(self, push, stop):
+                push({"kind": "command_done"})
+                push({"kind": "mood"})
+                gate.wait(3)
+                stop.set()
+
+        cfg = _cfg(llm=True)
+        reactor = Reactor(cfg, send=send, notify=lambda line: None,
+                          listening=lambda: True, clock=FakeClock(),
+                          hour=14, llm_reply=hang, llm_timeout=30)
+        try:
+            run_watch(cfg, reactor=reactor, sources=[ScriptedSource()])
+        finally:
+            gate.set()
+        moods = [e for e in sent if e.get("type") == "mood"]
+        assert moods, "inline mood never sent while llm hung"
