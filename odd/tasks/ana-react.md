@@ -141,13 +141,13 @@ Decisiones del usuario (ask_user_question, ambas "recomendado"):
 
 | ID | Spec | Route | Commit |
 |---|---|---|---|
-| T1 | S2 | writer W1: `ana/waifu.py`, `ana/overlay.py`, `tests/test_waifu.py`, `tests/test_overlay_lib.py` | (pendiente) |
-| T2 | S3 | writer W2: `ana/mood.py` (nuevo), `tests/test_mood.py` (nuevo) | (pendiente) |
-| T3 | S4 | inline: `ana/config.py`, `tests/test_config.py` | (pendiente) |
-| T4 | S5 | inline: `ana/react.py` (nuevo), `tests/test_react.py` (nuevo) | (pendiente) |
-| T5 | S6 | inline: `ana/cli.py`, `tests/test_cli.py` | (pendiente) |
-| T6 | S6 | inline: `README.md` | (pendiente) |
-| T7 | S7 | inline: suite + smoke E2E + commits en `feat/ana-react` | (pendiente) |
+| T1 | S2 | writer W1: `ana/waifu.py`, `ana/overlay.py`, `tests/test_waifu.py`, `tests/test_overlay_lib.py` | 3ea4e16 |
+| T2 | S3 | writer W2: `ana/mood.py` (nuevo), `tests/test_mood.py` (nuevo) | 2fcea9b |
+| T3 | S4 | inline: `ana/config.py`, `tests/test_config.py` | d9ba8fc |
+| T4 | S5 | inline: `ana/react.py` (nuevo), `tests/test_react.py` (nuevo) | 81d621d |
+| T5 | S6 | inline: `ana/cli.py`, `tests/test_cli.py` | 3cd79d8 |
+| T6 | S6 | inline: `README.md` | 3cd79d8 |
+| T7 | S7 | inline: suite + smoke E2E + commits en `feat/ana-react` | 70727a1 (doc) |
 
 ## Log
 
