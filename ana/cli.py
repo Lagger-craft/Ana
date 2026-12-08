@@ -25,6 +25,7 @@ from . import memory
 from .agent import AgentError, ToolRegistry, run_agent
 from .client import ProviderClient, ProviderError
 from .config import Config, ConfigError, Provider, ScreenConfig, load_config, write_template, default_config_path
+from .mood import KINDS as REACT_KINDS
 # screen is the leaf module: it hosts the shared ffprobe/ffmpeg resize
 # seam (used by _encode_image and by the screen capture path). The
 # dependency must stay cli → screen, never the reverse.
@@ -663,6 +664,71 @@ def _switchable(cfg: Config, provider_name: str) -> StreamFn:
     return switchable
 
 
+def _print_reaction(out, cfg) -> int:
+    """Print one `ana react` outcome (S6) and its exit code."""
+    if out.status == "disabled":
+        print("(react deshabilitado en la config)")
+        return 0
+    if out.status == "quiet":
+        start, end = cfg.react.quiet
+        print(f"(silencio: quiet_hours {start:02d}:00-{end:02d}:00)")
+        return 0
+    if out.status == "no_capacity":
+        print("error: no hay batería legible en "
+              "/sys/class/power_supply", file=sys.stderr)
+        return 1
+    if out.status == "notify":
+        print(f"(aviso de escritorio: {out.line})")
+        return 0
+    if out.status == "noop":
+        print(f"(sin overlay ni aviso: {out.line})")
+        return 0
+    # sent: the waifu got mood + line
+    print(f"(waifu: mood={out.mood})")
+    print(out.line)
+    return 0
+
+
+def _run_react(args, cfg_path) -> int:
+    """`ana react [texto...] [--event KIND] [--llm]` — one reaction."""
+    from dataclasses import replace
+
+    from .react import Reactor, build_llm_reply
+
+    if not args.event and not args.react_args:
+        print("error: react necesita un texto o --event "
+              f"({', '.join(REACT_KINDS)})", file=sys.stderr)
+        return 1
+    cfg = load_config(cfg_path)
+    if args.llm or args.no_fallback:
+        # the flags widen this ONE call; the config stays untouched
+        cfg = replace(
+            cfg, react=replace(
+                cfg.react,
+                llm=cfg.react.llm or args.llm,
+                fallback_notify=(cfg.react.fallback_notify
+                                 and not args.no_fallback)))
+    llm_reply = build_llm_reply(cfg) if cfg.react.llm else None
+    reactor = Reactor(cfg, llm_reply=llm_reply)
+    if args.event:
+        kind, line = args.event, None
+    else:
+        kind, line = "generic", " ".join(args.react_args)
+    return _print_reaction(reactor.react(kind, line=line, force=True), cfg)
+
+
+def _run_watch(args, cfg_path) -> int:
+    """`ana watch` — the desktop reaction daemon (S5/S6)."""
+    from .react import run_watch
+
+    cfg = load_config(cfg_path)
+    if not cfg.react.enabled:
+        print("(react deshabilitado en la config)")
+        return 0
+    print("ana watch: reacciones activas (Ctrl+C para parar)")
+    return run_watch(cfg)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="ana",
@@ -674,13 +740,30 @@ def main(argv: list[str] | None = None) -> int:
                         help="full-screen Textual interface (same as "
                              "`ana tui`)")
     parser.add_argument("command", nargs="?",
-                        choices=("init", "chat", "tui", "waifu", "talk"),
+                        choices=("init", "chat", "tui", "waifu", "talk",
+                                 "react", "watch"),
                         help="init: write starter config; chat: REPL "
                              "(default); tui: full-screen interface; "
                              "waifu: PNG avatar overlay window; talk: "
                              "headless voice hotkey — record → turn → "
                              "spoken reply, no window (global "
-                             "push-to-talk for Hyprland)")
+                             "push-to-talk for Hyprland); react: one-shot "
+                             "waifu reaction to an event; watch: desktop "
+                             "reaction daemon (notifications + battery)")
+    parser.add_argument("react_args", nargs="*", metavar="TEXTO",
+                        help="`ana react`: words joined as the reaction "
+                             "line")
+    parser.add_argument("--event", dest="event", choices=REACT_KINDS,
+                        metavar="KIND",
+                        help="react: react to a known event kind instead "
+                             "of free text")
+    parser.add_argument("--llm", action="store_true",
+                        help="react: generate the reaction line with the "
+                             "model (opt-in, nothing leaves the machine "
+                             "without it)")
+    parser.add_argument("--no-fallback", action="store_true",
+                        help="react: never fall back to notify-send when "
+                             "no overlay listens")
     parser.add_argument("--config", help="path to config.toml")
     parser.add_argument("--provider", help="provider name from the config")
     parser.add_argument("--model", help="model id override")
@@ -714,6 +797,11 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
 
+    if args.react_args and args.command != "react":
+        # `react` owns the trailing words; every other command keeps
+        # rejecting stray arguments the way argparse always did
+        parser.error(f"unrecognized arguments: {' '.join(args.react_args)}")
+
     if args.command == "init":
         path = default_config_path()
         if path.exists():
@@ -735,6 +823,12 @@ def main(argv: list[str] | None = None) -> int:
 
     stream_fn_provider = args.provider
     try:
+        if args.command == "react":
+            return _run_react(args, cfg_path)
+
+        if args.command == "watch":
+            return _run_watch(args, cfg_path)
+
         if args.message:
             cfg = load_config(cfg_path)
             screen_outcome = None

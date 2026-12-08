@@ -261,6 +261,50 @@ and the classic REPL (`ana`) push each reply as a `say` event, and voice
 rounds wrap the spoken reply with `state: talk` → `state: idle` (S15b),
 so the waifu reacts the same way no matter where you chat.
 
+### Desktop reactions — `ana watch` / `ana react` (S4-S6)
+
+Ana can react to what you are doing, the way a desktop shell does: the
+`ana watch` daemon maps desktop events to waifu reactions (a `mood` plus
+a subtitle line), and `ana react` fires a single reaction on demand.
+
+```sh
+.venv/bin/ana watch                           # notifications + battery + mood ticker
+.venv/bin/ana react "la compilación terminó"  # one-shot line from free text
+.venv/bin/ana react --event notification      # one-shot line from the catalog
+.venv/bin/ana react --event battery_low       # fills the real capacity from sysfs
+.venv/bin/ana react --event command_done --llm  # line composed by the model
+```
+
+Config (`~/.config/ana/config.toml`, `ana init` ships it commented):
+
+```toml
+[react]
+enabled = true
+quiet_hours = "22:00-08:00"   # "" = no silence; wraps midnight
+min_interval_seconds = 20     # debounce between reactions
+llm = false                   # opt-in: events become model turns
+fallback_notify = true        # notify-send when no overlay listens
+```
+
+Notes:
+
+- **Moods** (S2): the overlay understands `{"type": "mood", "mood": ...}`
+  with `neutral`, `happy`, `curious`, `alert`, `sleepy`. Drop a
+  `<mood>.png` next to `idle.png` in `~/.local/share/ana/waifu/` and the
+  waifu uses it as a pose while idle; without art only the subtitle color
+  changes. The mood ticker re-rolls the mood every 15 minutes from the
+  time of day.
+- **Privacy**: with `llm = false` (the default) nothing leaves the
+  machine — reactions are local catalog lines. With `llm = true` only the
+  event description (app + summary, or the battery level) is sent to the
+  configured provider to compose the line.
+- The watcher ignores Ana's own fallback notifications (no feedback
+  loop), debounces bursts, and stays silent during `quiet_hours`.
+- Any shell hook can fire a reaction — next to `inir hook` for long
+  commands, `ana react "el build terminó"` gives the waifu its line.
+- Start it at login with your desktop's autostart (e.g. KDE System
+  Settings › Autostart → command `ana watch`).
+
 ### Keyboard shortcuts (S15)
 
 Two global shortcuts, currently bound on **KDE Plasma 6** — the

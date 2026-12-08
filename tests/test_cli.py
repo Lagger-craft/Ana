@@ -1095,3 +1095,111 @@ class TestPriorCaptureNeverResentToCloud:
                  emit=out_lines.append)
         self._assert_never_leaked(requests, "\n".join(out_lines),
                                   "captura de juego")
+
+
+# ------------------------------------------------- reacciones (S6)
+class TestReactWatchCli:
+    @pytest.fixture
+    def delivery(self, monkeypatch):
+        """Record what `ana react` would send; no FIFO, no notify-send."""
+        sent, notified = [], []
+        monkeypatch.setattr("ana.react.waifu_send", sent.append)
+        monkeypatch.setattr("ana.react.notify_fallback", notified.append)
+        monkeypatch.setattr("ana.react.fifo_listening", lambda: True)
+        return sent, notified
+
+    def test_react_free_text_sends_say_and_prints(self, cfg, delivery,
+                                                  capsys):
+        sent, _ = delivery
+        rc = main(["--config", str(cfg), "react", "hola", "mundo"])
+        assert rc == 0
+        types = [e["type"] for e in sent]
+        assert types == ["mood", "say"]
+        assert sent[1]["text"] == "hola mundo"
+        out = capsys.readouterr().out
+        assert "(waifu: mood=" in out
+        assert "hola mundo" in out
+
+    def test_react_event_kind_uses_catalog_line(self, cfg, delivery,
+                                                capsys):
+        sent, _ = delivery
+        rc = main(["--config", str(cfg), "react", "--event",
+                   "notification"])
+        assert rc == 0
+        say = [e for e in sent if e["type"] == "say"]
+        assert say and say[0]["text"].strip()
+        assert "(waifu: mood=" in capsys.readouterr().out
+
+    def test_react_without_text_or_event_is_a_usage_error(
+            self, cfg, capsys):
+        rc = main(["--config", str(cfg), "react"])
+        assert rc == 1
+        assert "react" in capsys.readouterr().err
+
+    def test_react_disabled_config_prints_and_sends_nothing(
+            self, tmp_path, delivery, capsys):
+        sent, _ = delivery
+        cfg_path = tmp_path / "config.toml"
+        write_template(cfg_path)
+        cfg_path.write_text(cfg_path.read_text()
+                            + "\n[react]\nenabled = false\n")
+        rc = main(["--config", str(cfg_path), "react", "hola"])
+        assert rc == 0
+        assert sent == []
+        assert "deshabilitado" in capsys.readouterr().out
+
+    def test_react_event_battery_low_needs_capacity(
+            self, cfg, delivery, monkeypatch, capsys):
+        _, _ = delivery
+        monkeypatch.setattr("ana.react.read_capacity", lambda root=None: None)
+        rc = main(["--config", str(cfg), "react", "--event",
+                   "battery_low"])
+        assert rc == 1
+        assert "batería" in capsys.readouterr().err
+
+    def test_react_event_battery_low_formats_pct(
+            self, cfg, delivery, monkeypatch, capsys):
+        sent, _ = delivery
+        monkeypatch.setattr("ana.react.read_capacity", lambda root=None: 8)
+        rc = main(["--config", str(cfg), "react", "--event",
+                   "battery_low"])
+        assert rc == 0
+        say = [e for e in sent if e["type"] == "say"]
+        assert "8%" in say[0]["text"]
+
+    def test_react_unknown_event_rejected_by_argparse(self, cfg):
+        with pytest.raises(SystemExit) as exc:
+            main(["--config", str(cfg), "react", "--event", "meteora"])
+        assert exc.value.code == 2
+
+    def test_watch_disabled_prints_and_exits_zero(self, tmp_path, capsys):
+        cfg_path = tmp_path / "config.toml"
+        write_template(cfg_path)
+        cfg_path.write_text(cfg_path.read_text()
+                            + "\n[react]\nenabled = false\n")
+        rc = main(["--config", str(cfg_path), "watch"])
+        assert rc == 0
+        assert "deshabilitado" in capsys.readouterr().out
+
+    def test_watch_delegates_to_run_watch(self, cfg, monkeypatch,
+                                          capsys):
+        calls = []
+        monkeypatch.setattr("ana.react.run_watch",
+                            lambda c: calls.append(c) or 0)
+        rc = main(["--config", str(cfg), "watch"])
+        assert rc == 0
+        assert len(calls) == 1 and calls[0].react.enabled is True
+        assert "reacciones activas" in capsys.readouterr().out
+
+    def test_help_lists_react_and_watch(self, capsys):
+        with pytest.raises(SystemExit) as exc:
+            main(["--help"])
+        assert exc.value.code == 0
+        out = capsys.readouterr().out
+        assert "react" in out and "watch" in out
+
+    def test_stray_arguments_still_error(self, cfg, capsys):
+        """`ana chat extra` keeps failing: only `react` takes words."""
+        with pytest.raises(SystemExit) as exc:
+            main(["--config", str(cfg), "chat", "extra"])
+        assert exc.value.code == 2
