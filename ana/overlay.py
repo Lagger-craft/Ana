@@ -8,6 +8,7 @@ applies them through ana.waifu.parse_event / WaifuState.coerce:
     {"type": "state", "state": "talk"}   avatar mouth state
     {"type": "say",   "text": "..."}     subtitle line
     {"type": "mood",  "mood": "happy"}  mood label/pose (S2)
+    {"type": "monitor", "monitor": "DP-1"}  re-anchor (S8; "" = startup)
     {"type": "quit"}                     exit
 
 Missing avatar PNGs degrade to a numbered placeholder (so the window is
@@ -22,8 +23,8 @@ import sys
 
 from .waifu import (avatar_size, blink_params, choose_monitor,
                     DEFAULT_AVOID_MONITOR, fade_steps, parse_event,
-                    parse_mood, resolve_asset, resolve_mood_asset,
-                    WaifuState, waifu_dir)
+                    parse_mood, parse_monitor, resolve_asset,
+                    resolve_mood_asset, WaifuState, waifu_dir)
 
 def _placeholder(name: str) -> bytes:
     """A plain rounded rect with the state name, so tests without art
@@ -54,6 +55,9 @@ def read_events_forever(apply=None, stream=None):
             continue
         if line == '{"type": "quit"}':
             return WaifuState.IDLE
+        if parse_monitor(line) is not None:
+            # S8 re-anchoring belongs to the GTK loop, not to apply()
+            continue
         new_mood = parse_mood(line)
         if new_mood is not None:
             mood = new_mood
@@ -191,6 +195,7 @@ def run_overlay() -> int:
     picked = _choose_gdk_monitor(Gtk4LayerShell)
     if picked is not None:
         Gtk4LayerShell.set_monitor(window, picked)
+    current_monitor = [picked]   # None = compositor default (startup)
     _dbg("init done; is_layer=%s supported=%s",
          Gtk4LayerShell.is_layer_window(window),
          Gtk4LayerShell.is_supported())
@@ -305,6 +310,46 @@ def run_overlay() -> int:
         """Thread-safe apply: the widgets update on the GTK main loop."""
         GLib.idle_add(apply, state_name, text, mood)
 
+    def apply_monitor(connector: str) -> bool:
+        """S8: re-anchor the layer surface while the window is mapped.
+
+        Runs on the GTK loop via GLib.idle_add. An unknown connector is a
+        no-op; "" restores the monitor chosen at startup (None lets the
+        compositor decide — set_monitor's monitor arg is nullable).
+        """
+        if not isinstance(connector, str):
+            return False
+        if connector:
+            display = Gdk.Display.get_default()
+            if display is None:
+                return False
+            monitors = display.get_monitors()
+            target = None
+            for i in range(monitors.get_n_items()):
+                monitor = monitors.get_item(i)
+                if monitor.get_connector() == connector:
+                    target = monitor
+                    break
+            if target is None:
+                _dbg("monitor %s not found; keeping current", connector)
+                return False
+        else:
+            target = picked
+
+        def connector_of(monitor):
+            return monitor.get_connector() if monitor is not None else None
+
+        if connector_of(target) == connector_of(current_monitor[0]):
+            return False                  # already there: no remap
+        try:
+            Gtk4LayerShell.set_monitor(window, target)
+        except Exception as exc:          # compositor quirks stay cosmetic
+            _dbg("set_monitor failed: %s", exc)
+            return False
+        current_monitor[0] = target
+        _dbg("monitor -> %s", connector or "initial")
+        return False                      # idle_add: run once
+
     def stop_window():
         window.destroy()
         _loop.quit()   # destroy alone leaves the invisible loop running
@@ -363,6 +408,10 @@ def run_overlay() -> int:
                     line, buf = buf.split(b"\n", 1)
                     text = line.decode("utf-8", "replace").strip()
                     if text:
+                        connector = parse_monitor(text)
+                        if connector is not None:
+                            GLib.idle_add(apply_monitor, connector)
+                            continue
                         state_name, subtitle = parse_event(text)
                         mood_name = parse_mood(text)
                         if state_name == "quit":

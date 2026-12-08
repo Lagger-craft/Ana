@@ -7,7 +7,7 @@ import pytest
 from ana.client import ProviderError
 from ana.cli import run_repl
 from ana.config import write_template
-from ana.waifu import (parse_event, parse_mood, resolve_asset,
+from ana.waifu import (parse_event, parse_monitor, parse_mood, resolve_asset,
                        resolve_mood_asset, WaifuState)
 
 
@@ -68,6 +68,43 @@ class TestMoodParsing:
         assert parse_event('{"type": "say", "text": "hola"}') == (None, "hola")
         assert parse_event('{"type": "quit"}') == ("quit", None)
         assert parse_event('{"type": "mood", "mood": "happy"}') == (None, None)
+
+
+class TestMonitorParsing:
+    """S8: {"type": "monitor"} moves the waifu; "" restores startup."""
+
+    def test_connector_is_returned(self):
+        assert parse_monitor(
+            json.dumps({"type": "monitor", "monitor": "DP-1"})) == "DP-1"
+        assert parse_monitor(
+            '{"type": "monitor", "monitor": "HDMI-A-1"}') == "HDMI-A-1"
+
+    def test_empty_connector_means_restore(self):
+        assert parse_monitor('{"type": "monitor", "monitor": ""}') == ""
+
+    @pytest.mark.parametrize("line", [
+        '{"type": "monitor", "monitor": 7}',
+        '{"type": "monitor", "monitor": null}',
+        '{"type": "monitor"}',
+        '{"type": "state", "state": "talk", "monitor": "DP-1"}',
+        '{"type": "say", "text": "hola", "monitor": "DP-1"}',
+        '{"type": "mood", "mood": "happy"}',
+        '{"type": "quit"}',
+        '{"type": "frobnicate"}',
+        '[1, 2, 3]',
+        'null',
+        'not json at all',
+        '',
+    ])
+    def test_non_monitor_events_return_none(self, line):
+        assert parse_monitor(line) is None
+
+    def test_parse_event_keeps_state_say_quit_contract(self):
+        # the new monitor event must not change parse_event's 2-tuple
+        assert parse_event('{"type": "state", "state": "talk"}') == ("talk", None)
+        assert parse_event('{"type": "say", "text": "hola"}') == (None, "hola")
+        assert parse_event('{"type": "quit"}') == ("quit", None)
+        assert parse_event('{"type": "monitor", "monitor": "DP-1"}') == (None, None)
 
 
 class TestStateFallback:

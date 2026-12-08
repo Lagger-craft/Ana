@@ -110,3 +110,16 @@ def test_no_apply_callback_still_consumes_events():
     assert overlay_mod.read_events_forever(
         stream=_events('{"type": "mood", "mood": "happy"}')) == \
         overlay_mod.WaifuState.IDLE
+
+
+def test_monitor_event_leaves_apply_contract_untouched():
+    """S8: the FIFO re-anchor event is handled outside read_events_forever."""
+    seen = []
+    result = overlay_mod.read_events_forever(
+        apply=_collect(seen),
+        stream=_events(
+            '{"type": "monitor", "monitor": "DP-1"}',
+            '{"type": "say", "text": "hola"}',
+        ))
+    assert result == overlay_mod.WaifuState.IDLE
+    assert seen == [("idle", "hola", None)]

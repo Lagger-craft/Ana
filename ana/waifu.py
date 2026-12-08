@@ -22,7 +22,8 @@ from enum import Enum
 from pathlib import Path
 
 __all__ = ["WaifuState", "MOOD_NAMES", "parse_event", "parse_mood",
-           "resolve_asset", "resolve_mood_asset", "waifu_dir"]
+           "parse_monitor", "resolve_asset", "resolve_mood_asset",
+           "waifu_dir"]
 
 MOOD_NAMES = ("neutral", "happy", "curious", "alert", "sleepy")
 
@@ -103,6 +104,24 @@ def parse_mood(line: str) -> str | None:
     mood = event.get("mood")
     return (mood if isinstance(mood, str) and mood in MOOD_NAMES
             else None)
+
+
+def parse_monitor(line: str) -> str | None:
+    """Connector from a valid monitor event; None for anything else.
+
+    S8: the watcher sends ``{"type": "monitor", "monitor": "DP-1"}``
+    to re-anchor the waifu; an empty connector means "restore the
+    monitor chosen at startup". Like parse_mood, never raises and
+    leaves parse_event's (state, subtitle) contract untouched.
+    """
+    try:
+        event = json.loads(line)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(event, dict) or event.get("type") != "monitor":
+        return None
+    connector = event.get("monitor")
+    return connector if isinstance(connector, str) else None
 
 
 def parse_event(line: str) -> "tuple[str | None, str | None]":

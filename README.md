@@ -294,6 +294,10 @@ Notes:
   waifu uses it as a pose while idle; without art only the subtitle color
   changes. The mood ticker re-rolls the mood every 15 minutes from the
   time of day.
+- **Fullscreen mode** (S8): while any window is fullscreen the waifu
+  moves over that window's monitor and reactions skip the desktop notice
+  (the line still shows in the subtitle). Detection is Umbriel-only
+  (`umbriel windows --json`); other composites keep today's behavior.
 - **Privacy**: with `llm = false` (the default) nothing leaves the
   machine — reactions are local catalog lines. With `llm = true` only the
   event description (app + summary, or the battery level) is sent to the

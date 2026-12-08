@@ -1,17 +1,20 @@
 """Tests for ana/react — reactor, sources and watch loop (spec S5)."""
 
+import json
 import os
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
 from ana.config import Config, Provider, ReactConfig
 from ana import react as react_mod
-from ana.react import (BatterySource, MoodTicker, NotificationSource,
-                       NotifyParser, Reactor, describe_event, fifo_listening,
-                       notify_fallback, read_ac_online, read_capacity,
-                       run_watch)
+from ana.react import (BatterySource, FullscreenSource, MoodTicker,
+                       NotificationSource, NotifyParser, Reactor,
+                       describe_event, fifo_listening, fullscreen_state,
+                       notify_fallback, query_fullscreen, read_ac_online,
+                       read_capacity, run_watch, set_fullscreen)
 
 
 def _provider():
@@ -143,7 +146,8 @@ method call time=2.0 serial=8 path=/org/freedesktop/Notifications; interface=org
 
 class TestReactor:
     def _reactor(self, *, listening=True, sent=None, notified=None,
-                 capacity=lambda: None, llm_reply=None, **cfg_kwargs):
+                 capacity=lambda: None, llm_reply=None, fullscreen=False,
+                 **cfg_kwargs):
         sent = sent if sent is not None else []
         notified = notified if notified is not None else []
         return Reactor(
@@ -155,6 +159,7 @@ class TestReactor:
             hour=14,
             capacity=capacity,
             llm_reply=llm_reply,
+            fullscreen=lambda: fullscreen,
         ), sent, notified
 
     def test_disabled_config_does_nothing(self):
@@ -251,6 +256,45 @@ class TestReactor:
         r, _, _ = self._reactor()
         with pytest.raises(ValueError):
             r.react("meteora")
+
+    def test_fullscreen_with_listener_sends_line_and_no_notice(self):
+        r, sent, notified = self._reactor(listening=True, fullscreen=True)
+        out = r.react("notification", detail="juego: hola")
+        assert out.status == "sent"
+        assert [e["type"] for e in sent] == ["mood", "say"]
+        assert sent[1]["text"] == out.line
+        assert notified == []
+
+    def test_fullscreen_without_listener_is_noop_without_notice(self):
+        r, sent, notified = self._reactor(listening=False, fullscreen=True)
+        out = r.react("notification")
+        assert out.status == "noop"
+        assert sent == [] and notified == []
+
+    def test_inactive_fullscreen_keeps_the_notify_fallback(self):
+        r, sent, notified = self._reactor(listening=False, fullscreen=False)
+        out = r.react("notification")
+        assert out.status == "notify"
+        assert sent == [] and len(notified) == 1
+
+    def test_mood_ticker_is_unaffected_by_fullscreen(self):
+        r, sent, notified = self._reactor(fullscreen=True)
+        assert r.react("mood").status == "sent"
+        assert [e["type"] for e in sent] == ["mood"]
+        assert notified == []
+
+    def test_default_seam_queries_fresh_on_every_reaction(self, monkeypatch):
+        results = iter([(True, None), (False, None)])
+        monkeypatch.setattr(react_mod, "query_fullscreen",
+                            lambda: next(results))
+        sent, notified = [], []
+        r = Reactor(_cfg(), send=sent.append, notify=notified.append,
+                    listening=lambda: False, clock=FakeClock(), hour=14)
+        first = r.react("notification", force=True)
+        second = r.react("notification", force=True)
+        assert first.status == "noop"     # no notice while fullscreen
+        assert second.status == "notify"  # fresh query, not cached True
+        assert len(notified) == 1 and sent == []
 
 
 class TestDescribeEvent:
@@ -351,6 +395,21 @@ class TestNotificationSourceRun:
 
 
 class TestRunWatch:
+    @pytest.fixture(autouse=True)
+    def _clean_fullscreen_state(self):
+        set_fullscreen(False, None)
+        yield
+        set_fullscreen(False, None)
+
+    @staticmethod
+    def _one_shot(event):
+        class OneShotSource:
+            def run(self, push, stop):
+                push(event)
+                stop.set()
+
+        return OneShotSource()
+
     def test_reactor_receives_source_events(self, tmp_path):
         sent = []
 
@@ -405,3 +464,231 @@ method call time=1.0 serial=7 path=/org/freedesktop/Notifications; interface=org
         got = [r for r in (parser.feed(line) for line
                            in record.splitlines()) if r]
         assert got == [("firefox", "Ultimo aviso")]
+
+
+class TestQueryFullscreen:
+    """S8 detection: Umbriel JSON, visible windows, fail closed."""
+
+    @staticmethod
+    def _result(windows):
+        return SimpleNamespace(returncode=0, stdout=json.dumps(windows))
+
+    def test_visible_fullscreen_reports_its_output_and_umbriel_command(self):
+        calls = []
+
+        def run(cmd, **kwargs):
+            calls.append((cmd, kwargs))
+            return self._result([
+                {"visible": False, "fullscreen": True, "output": "DP-2",
+                 "focused": True},
+                {"visible": True, "fullscreen": False, "output": "DP-1",
+                 "focused": True},
+                {"visible": True, "fullscreen": True, "output": "HDMI-A-1",
+                 "focused": False},
+            ])
+
+        assert query_fullscreen(run=run) == (True, "HDMI-A-1")
+        assert calls[0][0] == ["umbriel", "windows", "--json"]
+        assert calls[0][1].get("timeout") in (3, 3.0)
+
+    def test_focused_fullscreen_wins_when_several_are_visible(self):
+        def run(cmd, **kwargs):
+            return self._result([
+                {"visible": True, "fullscreen": True, "output": "DP-2",
+                 "focused": False},
+                {"visible": True, "fullscreen": True, "output": "DP-1",
+                 "focused": True},
+            ])
+
+        assert query_fullscreen(run=run) == (True, "DP-1")
+
+    def test_no_visible_fullscreen_window_is_inactive(self):
+        def run(cmd, **kwargs):
+            return self._result([{"visible": True, "fullscreen": False,
+                                  "output": "DP-1", "focused": True}])
+
+        assert query_fullscreen(run=run) == (False, None)
+
+    def test_active_window_without_connector_has_no_output(self):
+        def run(cmd, **kwargs):
+            return self._result([{"visible": True, "fullscreen": True,
+                                  "focused": True, "output": ""}])
+
+        assert query_fullscreen(run=run) == (True, None)
+
+    def test_missing_binary_is_a_fail_closed_noop(self):
+        def run(cmd, **kwargs):
+            raise FileNotFoundError("umbriel")
+
+        assert query_fullscreen(run=run) == (False, None)
+
+    def test_timeout_is_a_fail_closed_noop(self):
+        def run(cmd, **kwargs):
+            raise TimeoutError("umbriel timed out")
+
+        assert query_fullscreen(run=run) == (False, None)
+
+    @pytest.mark.parametrize("stdout", ["not json at all", "{}", "null"])
+    def test_garbage_json_is_a_fail_closed_noop(self, stdout):
+        def run(cmd, **kwargs):
+            return SimpleNamespace(returncode=0, stdout=stdout)
+
+        assert query_fullscreen(run=run) == (False, None)
+
+    def test_nonzero_exit_is_a_fail_closed_noop(self):
+        def run(cmd, **kwargs):
+            return SimpleNamespace(returncode=1,
+                                   stdout=json.dumps([{"visible": True,
+                                                       "fullscreen": True}]))
+
+        assert query_fullscreen(run=run) == (False, None)
+
+
+class TestFullscreenSource:
+    """S8 watcher source: edge-triggered, silent on query failure."""
+
+    @staticmethod
+    def _source(windows):
+        def run(cmd, **kwargs):
+            return SimpleNamespace(returncode=0, stdout=json.dumps(windows))
+
+        return FullscreenSource(run=run)
+
+    def test_first_poll_is_silent_then_changes_emit_edges(self):
+        windows = []
+        source = self._source(windows)
+        assert source.poll() == []          # first sample only records
+
+        windows.append({"visible": True, "fullscreen": True,
+                        "output": "DP-1", "focused": True})
+        assert source.poll() == [{"kind": "fullscreen", "active": True,
+                                  "output": "DP-1"}]
+        assert source.poll() == []          # unchanged
+
+        windows[0]["output"] = "DP-2"
+        assert source.poll() == [{"kind": "fullscreen", "active": True,
+                                  "output": "DP-2"}]
+
+        windows.clear()
+        assert source.poll() == [{"kind": "fullscreen", "active": False,
+                                  "output": None}]
+        assert source.poll() == []
+
+    def test_failing_query_is_silent_and_never_raises(self):
+        def boom(cmd, **kwargs):
+            raise OSError("umbriel missing")
+
+        source = FullscreenSource(run=boom)
+        assert source.poll() == []
+        assert source.poll() == []
+
+        def garbage(cmd, **kwargs):
+            return SimpleNamespace(returncode=0, stdout="<<<")
+
+        source = FullscreenSource(run=garbage)
+        assert source.poll() == []
+        assert source.poll() == []
+
+    def test_failure_after_active_does_not_fake_a_leave(self):
+        windows = [{"visible": True, "fullscreen": True,
+                    "output": "DP-1", "focused": True}]
+        holder = [True]
+
+        def run(cmd, **kwargs):
+            if not holder[0]:
+                raise OSError("umbriel gone")
+            return SimpleNamespace(returncode=0, stdout=json.dumps(windows))
+
+        source = FullscreenSource(run=run)
+        assert source.poll() == []
+        windows[0]["output"] = "DP-2"
+        assert source.poll() == [{"kind": "fullscreen", "active": True,
+                                  "output": "DP-2"}]
+        holder[0] = False
+        assert source.poll() == []
+
+    def test_run_waits_the_configured_interval(self):
+        class FakeStop:
+            def __init__(self):
+                self.gone = False
+                self.waits = []
+
+            def is_set(self):
+                return self.gone
+
+            def set(self):
+                self.gone = True
+
+            def wait(self, seconds):
+                self.waits.append(seconds)
+                self.gone = True
+                return True
+
+        stop = FakeStop()
+        pushed = []
+        source = FullscreenSource(interval=0.5)
+        event = {"kind": "fullscreen", "active": True, "output": "DP-1"}
+        source.poll = lambda: [event]
+        source.run(pushed.append, stop)
+        assert stop.waits == [0.5]
+        assert pushed == [event]
+
+
+class TestRunWatchFullscreenForwarding:
+    """S8: run_watch mirrors fullscreen edges to the overlay FIFO."""
+
+    @pytest.fixture(autouse=True)
+    def _clean_fullscreen_state(self):
+        set_fullscreen(False, None)
+        yield
+        set_fullscreen(False, None)
+
+    @staticmethod
+    def _run(event, sent):
+        class OneShotSource:
+            def run(self, push, stop):
+                push(event)
+                stop.set()
+
+        reactor = Reactor(_cfg(), send=sent.append, notify=lambda line: None,
+                          listening=lambda: True, clock=FakeClock(), hour=14,
+                          fullscreen=lambda: fullscreen_state()[0])
+        run_watch(_cfg(), reactor=reactor, sources=[OneShotSource()],
+                  send=sent.append)
+
+    def test_entering_fullscreen_sends_the_connector(self):
+        sent = []
+        self._run({"kind": "fullscreen", "active": True,
+                   "output": "DP-1"}, sent)
+        assert {"type": "monitor", "monitor": "DP-1"} in sent
+        assert fullscreen_state() == (True, "DP-1")
+
+    def test_leaving_fullscreen_sends_restore(self):
+        sent = []
+        self._run({"kind": "fullscreen", "active": False,
+                   "output": "DP-1"}, sent)
+        assert {"type": "monitor", "monitor": ""} in sent
+        assert fullscreen_state() == (False, None)
+
+    def test_active_without_output_sends_no_monitor_event(self):
+        sent = []
+        self._run({"kind": "fullscreen", "active": True,
+                   "output": None}, sent)
+        assert [e for e in sent if e["type"] == "monitor"] == []
+        assert fullscreen_state() == (True, None)
+
+    def test_other_events_still_reach_the_reactor(self):
+        class TwoEventsSource:
+            def run(self, push, stop):
+                push({"kind": "fullscreen", "active": True,
+                      "output": "DP-1"})
+                push({"kind": "command_done"})
+                stop.set()
+
+        sent = []
+        reactor = Reactor(_cfg(), send=sent.append, notify=lambda line: None,
+                          listening=lambda: True, clock=FakeClock(), hour=14)
+        run_watch(_cfg(), reactor=reactor, sources=[TwoEventsSource()],
+                  send=sent.append)
+        assert {"type": "monitor", "monitor": "DP-1"} in sent
+        assert {"type": "say"} in [{"type": e["type"]} for e in sent]

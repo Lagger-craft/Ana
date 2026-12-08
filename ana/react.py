@@ -6,6 +6,10 @@ event plus a `say` line through the overlay FIFO, or a `notify-send`
 fallback (app name "Ana") when no overlay listens. `ana react` fires a
 single reaction on demand.
 
+S8: while a visible window is fullscreen (Umbriel only), the desktop
+notice is suppressed — the subtitle still reaches the overlay — and the
+waifu is re-anchored to that window's monitor. Detection fails closed.
+
 Privacy (S4): event text only reaches the model when ``[react].llm`` is
 true; with the default ``llm = false`` nothing leaves the machine.
 
@@ -16,6 +20,7 @@ never sees the `Notify` method call, so `dbus-monitor` is the seam.
 
 from __future__ import annotations
 
+import json
 import os
 import queue
 import re
@@ -30,10 +35,11 @@ from .config import Config
 from .waifu import fifo_path, sanitize_for_speech, waifu_send
 
 __all__ = ["Reaction", "Reactor", "NotifyParser", "NotificationSource",
-           "BatterySource", "MoodTicker", "describe_event",
-           "build_llm_reply", "fifo_listening", "notify_fallback",
-           "read_capacity", "read_ac_online", "run_watch",
-           "SYSFS_POWER", "SELF_APP"]
+           "BatterySource", "MoodTicker", "FullscreenSource",
+           "describe_event", "build_llm_reply", "fifo_listening",
+           "notify_fallback", "query_fullscreen", "fullscreen_state",
+           "set_fullscreen", "read_capacity", "read_ac_online",
+           "run_watch", "SYSFS_POWER", "SELF_APP"]
 
 SYSFS_POWER = "/sys/class/power_supply"
 SELF_APP = "ana"           # our own fallback notices: never re-react
@@ -78,6 +84,98 @@ def notify_fallback(line: str) -> None:
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except (OSError, subprocess.SubprocessError):
         pass
+
+
+# ------------------------------------------------------- fullscreen (S8)
+
+def _query_fullscreen(run=None) -> "tuple[bool, str | None] | None":
+    """Umbriel's visible fullscreen window, or None when unavailable.
+
+    ``None`` (unlike the public ``(False, None)``) means "could not
+    check": the watcher source then stays silent instead of reporting a
+    fake fullscreen exit when `umbriel` briefly fails.
+    """
+    try:
+        result = (run or subprocess.run)(
+            ["umbriel", "windows", "--json"],
+            capture_output=True, text=True, timeout=3.0, check=False)
+        if getattr(result, "returncode", 0) not in (None, 0):
+            return None
+        payload = getattr(result, "stdout", None)
+        if not isinstance(payload, (str, bytes, bytearray)):
+            return None
+        windows = json.loads(payload)
+        if not isinstance(windows, list):
+            return None
+        candidates = [w for w in windows
+                      if isinstance(w, dict)
+                      and w.get("visible") is True
+                      and w.get("fullscreen") is True]
+        if not candidates:
+            return (False, None)
+        chosen = next((w for w in candidates if w.get("focused") is True),
+                      candidates[0])
+        output = chosen.get("output")
+        if not isinstance(output, str) or not output:
+            output = None
+        return (True, output)
+    except Exception:           # missing binary, timeout, bad JSON, ...
+        return None
+
+
+def query_fullscreen(run=None) -> "tuple[bool, str | None]":
+    """Fresh ``(active, output)`` sample; fail closed on every error."""
+    sample = _query_fullscreen(run)
+    return sample if sample is not None else (False, None)
+
+
+def fullscreen_active() -> bool:
+    """Default Reactor seam: a fresh check on each reaction (one-shot)."""
+    return query_fullscreen()[0]
+
+
+class FullscreenSource:
+    """Polls Umbriel; emits only edges (first sample records state)."""
+
+    def __init__(self, interval: float = 2.0, run=None, clock=None) -> None:
+        self.interval = interval
+        self._run = run
+        self.clock = clock or time.monotonic
+        self._state: "tuple[bool, str | None] | None" = None
+        self._changed_at: float | None = None
+
+    def poll(self) -> list[dict]:
+        sample = _query_fullscreen(self._run)
+        if sample is None:      # cannot tell: never fake an edge
+            return []
+        previous = self._state
+        self._state = sample
+        if previous is None or previous == sample:
+            return []
+        self._changed_at = self.clock()
+        active, output = sample
+        return [{"kind": "fullscreen", "active": active,
+                 "output": output}]
+
+    def run(self, push, stop: threading.Event) -> None:
+        while not stop.is_set():
+            for event in self.poll():
+                push(event)
+            stop.wait(self.interval)
+
+
+_fullscreen_state: "tuple[bool, str | None]" = (False, None)
+
+
+def set_fullscreen(active: bool, output: str | None) -> None:
+    """Watch-process state for the Reactor (a tuple swap is atomic)."""
+    global _fullscreen_state
+    _fullscreen_state = (bool(active), output)
+
+
+def fullscreen_state() -> "tuple[bool, str | None]":
+    """Last fullscreen edge reported by the watch loop."""
+    return _fullscreen_state
 
 
 def read_capacity(root: str | None = None) -> int | None:
@@ -288,12 +386,13 @@ class Reactor:
 
     Seams: ``send`` (FIFO producer), ``notify`` (fallback), ``listening``
     (overlay alive), ``clock`` (debounce), ``hour`` (quiet hours),
-    ``llm_reply`` (opt-in model line), ``capacity`` (battery fallback).
+    ``llm_reply`` (opt-in model line), ``capacity`` (battery fallback),
+    ``fullscreen`` (callable -> bool; default: fresh Umbriel query).
     """
 
     def __init__(self, cfg: Config, *, send=None, notify=None,
                  listening=None, clock=None, hour=None, llm_reply=None,
-                 capacity=None) -> None:
+                 capacity=None, fullscreen=None) -> None:
         self.cfg = cfg
         self._send = send or waifu_send
         self._notify = notify or notify_fallback
@@ -302,6 +401,8 @@ class Reactor:
         self._hour = hour
         self._llm = llm_reply
         self._capacity = capacity or read_capacity
+        self._fullscreen = fullscreen if fullscreen is not None \
+            else fullscreen_active
         self._last: float | None = None
 
     def _now_hour(self) -> int:
@@ -311,6 +412,12 @@ class Reactor:
         if hour is not None:
             return int(hour)
         return time.localtime().tm_hour
+
+    def _in_fullscreen(self) -> bool:
+        try:
+            return bool(self._fullscreen())
+        except Exception:
+            return False            # a failed probe is not fullscreen
 
     def react(self, kind: str, *, pct: int | None = None,
               line: str | None = None, detail: str | None = None,
@@ -353,6 +460,10 @@ class Reactor:
                     pass                # resilience: local line stays
 
         if not self._listening():
+            if self._in_fullscreen():
+                # no desktop notice over a game; the subtitle was already
+                # delivered through the FIFO when an overlay listens
+                return Reaction("noop", line, chosen)
             if react_cfg.fallback_notify:
                 self._notify(line)
                 return Reaction("notify", line, chosen)
@@ -374,7 +485,8 @@ def _event_detail(event: dict) -> str | None:
 
 
 def default_sources() -> list:
-    return [NotificationSource(), BatterySource(), MoodTicker()]
+    return [NotificationSource(), BatterySource(), MoodTicker(),
+            FullscreenSource()]
 
 
 def _install_signals(stop: threading.Event) -> dict:
@@ -400,7 +512,7 @@ def _restore_signals(old: dict) -> None:
 
 
 def run_watch(cfg: Config, *, reactor: Reactor | None = None,
-              sources: list | None = None) -> int:
+              sources: list | None = None, send=None) -> int:
     """Block running the reaction loop until SIGINT/SIGTERM.
 
     Sources run in daemon threads and push event dicts into one queue;
@@ -409,8 +521,12 @@ def run_watch(cfg: Config, *, reactor: Reactor | None = None,
     stop = threading.Event()
     if reactor is None:
         llm_reply = build_llm_reply(cfg) if cfg.react.llm else None
-        reactor = Reactor(cfg, llm_reply=llm_reply)
+        # the source owns the probe in this long-running process
+        reactor = Reactor(cfg, llm_reply=llm_reply,
+                          fullscreen=lambda: fullscreen_state()[0])
     sources = default_sources() if sources is None else sources
+    sender = send if send is not None else getattr(reactor, "_send",
+                                                   waifu_send)
     events: "queue.Queue[dict]" = queue.Queue()
 
     threads = []
@@ -437,6 +553,19 @@ def run_watch(cfg: Config, *, reactor: Reactor | None = None,
             if kind == "notification" and \
                     str(event.get("app", "")).lower() == SELF_APP:
                 continue            # anti-loop: our own fallback notice
+            if kind == "fullscreen":
+                active = event.get("active") is True
+                raw_output = event.get("output")
+                output = (raw_output if isinstance(raw_output, str)
+                          and raw_output else None)
+                if not active:
+                    output = None       # no fullscreen -> no output
+                set_fullscreen(active, output)
+                if active and output:
+                    sender({"type": "monitor", "monitor": output})
+                elif not active:
+                    sender({"type": "monitor", "monitor": ""})
+                continue
             reactor.react(kind, pct=event.get("pct"),
                           detail=_event_detail(event))
     finally:
