@@ -30,6 +30,24 @@ class Tool:
             raise AgentError(f"invalid tool name: {self.name!r}")
 
 
+@dataclass(frozen=True)
+class ToolResult:
+    """Tool result that can also carry an image into the current turn.
+
+    ``text`` is what the model reads in the tool-result slot (exactly
+    what a plain str return would produce). When ``image`` is set —
+    ``{"media_type", "data(base64)}`` — run_agent appends a synthetic
+    user message carrying it and switches the run to the caller's
+    ``vision_model`` (or to ``vision_route(channel)`` when given, which
+    also pins provider/model/allowance per capture channel). Plain
+    str/dict returns keep today's behavior.
+    """
+
+    text: str
+    image: dict | None = None
+    channel: str = "local"
+
+
 class ToolRegistry:
     def __init__(self) -> None:
         self._tools: dict[str, Tool] = {}
@@ -82,24 +100,40 @@ def run_agent(
     on_tool: Callable[[str, dict], None] | None = None,
     system: str | None = None,
     max_rounds: int = 4,
+    vision_model: str | None = None,
+    vision_route: Callable[[str], tuple] | None = None,
 ) -> list[dict]:
     """Run one user turn with tools; return the updated history.
 
     ``messages`` must END with the user message. Text is streamed to
     ``emit`` as it arrives; ``on_tool(name, args)`` is called just
     before each tool runs so callers can surface progress.
+
+    A tool returning :class:`ToolResult` with an ``image`` injects it
+    as a synthetic user message before the next round: the run then
+    continues on ``vision_route(channel)`` — ``(client, model,
+    allow_cloud_images)`` — when given, else on ``vision_model``.
+    When the conversation already carries images, the injection is
+    skipped with an honest note (the local-only history guard wins).
     """
-    style = client.api_style
-    tools = registry.to_spec(style) if len(registry) else None
+    tools = registry.to_spec(client.api_style) if len(registry) else None
     if messages[-1]["role"] != "user":
         raise AgentError("messages must end with the user turn")
 
+    current_model = model
+    current_allow = False
+    history_has_images = any("images" in m for m in messages)
+
     for _round in range(max_rounds):
+        style = client.api_style
         reply_text: list[str] = []
         calls: list[dict] = []
         reasoning_noted = False
-        for event in client.stream_turn(messages, model, system=system,
-                                        tools=tools):
+        stream_kwargs: dict[str, Any] = {"system": system, "tools": tools}
+        if current_allow:
+            stream_kwargs["allow_cloud_images"] = True
+        for event in client.stream_turn(messages, current_model,
+                                        **stream_kwargs):
             if event["type"] == "text":
                 reply_text.append(event["content"])
                 emit(event["content"])
@@ -119,6 +153,23 @@ def run_agent(
             messages.append({"role": "assistant", "content": text})
             return messages
 
+        # one shared executor for both dialects: runs the tool, collects
+        # any image for same-turn injection, returns the result text
+        shots: list[tuple[str, dict]] = []
+
+        def _invoke(call: dict) -> str:
+            if on_tool:
+                on_tool(call["name"], call["arguments"])
+            try:
+                value = registry.call(call["name"], call["arguments"])
+            except AgentError as exc:
+                return f"tool error: {exc}"
+            if isinstance(value, ToolResult):
+                if value.image:
+                    shots.append((value.channel, value.image))
+                return value.text
+            return _stringify(value)
+
         if style == "anthropic":
             blocks: list[dict] = []
             if "".join(reply_text):
@@ -129,21 +180,10 @@ def run_agent(
                     "name": call["name"], "input": call["arguments"],
                 })
             messages.append({"role": "assistant", "content": blocks})
-            results: list[dict] = []
-            for call in calls:
-                if on_tool:
-                    on_tool(call["name"], call["arguments"])
-                try:
-                    value = registry.call(call["name"], call["arguments"])
-                    results.append({
-                        "type": "tool_result", "tool_use_id": call["id"],
-                        "content": _stringify(value),
-                    })
-                except AgentError as exc:
-                    results.append({
-                        "type": "tool_result", "tool_use_id": call["id"],
-                        "content": f"tool error: {exc}",
-                    })
+            results: list[dict] = [{
+                "type": "tool_result", "tool_use_id": call["id"],
+                "content": _invoke(call),
+            } for call in calls]
             messages.append({"role": "user", "content": results})
         else:
             assistant_msg: dict = {"role": "assistant",
@@ -160,17 +200,41 @@ def run_agent(
                                    } for c in calls]}
             messages.append(assistant_msg)
             for call in calls:
-                if on_tool:
-                    on_tool(call["name"], call["arguments"])
-                try:
-                    value = registry.call(call["name"], call["arguments"])
-                    content = _stringify(value)
-                except AgentError as exc:
-                    content = f"tool error: {exc}"
                 messages.append({
                     "role": "tool", "tool_call_id": call["id"],
-                    "content": content,
+                    "content": _invoke(call),
                 })
+
+        if shots:
+            if history_has_images:
+                # local-only history guard: a second image message would
+                # be refused by client hygiene — say so instead of
+                # silently dropping the picture
+                messages.append({
+                    "role": "user",
+                    "content": "Note: the screenshot could NOT be "
+                               "attached — this conversation already "
+                               "carries an image and images never leave "
+                               "the local route. Answer from the tool "
+                               "text only.",
+                })
+            else:
+                # same-turn injection: the picture rides back as a
+                # synthetic user message BEFORE the next round streams
+                messages.append({
+                    "role": "user",
+                    "content": "Screenshot attached — answer from this "
+                               "image.",
+                    "images": [img for _, img in shots],
+                })
+                history_has_images = True
+                if vision_route is not None:
+                    client, current_model, current_allow = \
+                        vision_route(shots[-1][0])
+                    tools = (registry.to_spec(client.api_style)
+                             if len(registry) else None)
+                elif vision_model:
+                    current_model = vision_model
 
     raise AgentError(
         f"model kept requesting tool rounds (limit {max_rounds}); stopping")

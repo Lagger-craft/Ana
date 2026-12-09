@@ -148,7 +148,7 @@ class TestToolInstances:
         assert set(reg.names()) == {
             "web_search", "hypr_active_window", "hypr_workspaces",
             "hypr_monitors", "hypr_version", "hypr_devices", "system_info",
-            "current_time", "memory_save", "memory_search"}
+            "current_time", "memory_save", "memory_search", "screenshot"}
 
 
 # --------------------------------------------- current_time (S8+)
@@ -284,3 +284,57 @@ class TestTimezoneDefault:
         out = tools.call("current_time", {})
         first = out.splitlines()[0]
         assert "T" in first       # ISO line stays machine-readable
+
+
+# ------------------------------------- screenshot tool (automatic)
+
+class TestScreenshotTool:
+    def test_registered_by_default(self):
+        from ana.tools import build_default_tools
+
+        assert "screenshot" in build_default_tools().names()
+
+    def test_capture_attaches_image_and_channel(self, monkeypatch):
+        from ana.config import ScreenConfig
+        from ana.tools import _screenshot_tool
+
+        part = {"media_type": "image/png", "data": "ZZ"}
+        seen = {}
+
+        def fake_capture(screen, announce):
+            seen["screen"] = screen
+            announce("(captura de pantalla en cola: kitty)")
+            return "cloud", part
+
+        monkeypatch.setattr("ana.screen.capture_for_context", fake_capture)
+        screen = ScreenConfig(cloud_apps=("minecraft",))
+        out = _screenshot_tool(screen)({})
+        assert out.image == part
+        assert out.channel == "cloud"
+        assert "kitty" in out.text
+        assert seen["screen"].cloud_apps == ("minecraft",)
+
+    def test_refusal_returns_text_without_image(self, monkeypatch):
+        from ana.tools import _screenshot_tool
+
+        monkeypatch.setattr("ana.screen.capture_for_context",
+                            lambda screen, announce: None)
+        out = _screenshot_tool(None)({})
+        assert out.image is None
+        assert out.channel == "local"
+        assert "capturar" in out.text
+
+    def test_no_policy_screen_uses_defaults(self, monkeypatch):
+        from ana.config import ScreenConfig
+        from ana.tools import _screenshot_tool
+
+        seen = {}
+
+        def fake_capture(screen, announce):
+            seen["screen"] = screen
+            return None
+
+        monkeypatch.setattr("ana.screen.capture_for_context", fake_capture)
+        _screenshot_tool(None)({})
+        assert isinstance(seen["screen"], ScreenConfig)
+        assert seen["screen"].cloud_apps == ()

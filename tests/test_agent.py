@@ -268,3 +268,102 @@ class TestReasoningNote:
             assert not any("razonando" in t for t in emitted)
         finally:
             server.stop()
+
+
+# ------------------------------------- screenshot ToolResult (port)
+
+from ana.agent import ToolResult  # noqa: E402
+
+
+class _FakeStreamClient:
+    """Scripted chat-style client: first call asks for a tool, then text."""
+
+    def __init__(self, script, name="c1"):
+        self.script = list(script)
+        self.calls = []
+        self.name = name
+        self.api_style = "chat"
+
+    def stream_turn(self, messages, model, system=None, tools=None,
+                    allow_cloud_images=False):
+        self.calls.append({"messages": list(messages), "model": model,
+                           "tools": tools,
+                           "allow_cloud_images": allow_cloud_images})
+        return iter(self.script.pop(0))
+
+
+def _chat_script():
+    tool_call = {"type": "tool_call", "id": "t1", "name": "screenshot",
+                 "arguments": {}}
+    return [[tool_call], [{"type": "text", "content": "veo la pantalla"},
+                          {"type": "finish"}]]
+
+
+class TestToolResultInjection:
+    def _registry(self, value):
+        from ana.agent import Tool, ToolRegistry
+
+        reg = ToolRegistry()
+        reg.register(Tool(name="screenshot", description="d",
+                          parameters={"type": "object", "properties": {}},
+                          fn=lambda args: value))
+        return reg
+
+    def test_image_rides_as_synthetic_user_message(self):
+        client = _FakeStreamClient(_chat_script())
+        client.api_style = "chat"
+        image = {"media_type": "image/png", "data": "ZZ"}
+        out = []
+        run_agent(client, [{"role": "user", "content": "¿qué veo?"}],
+                  "m1", self._registry(
+                      ToolResult("captura", image=image, channel="local")),
+                  emit=out.append, vision_model="vis-model")
+        second = client.calls[1]
+        assert second["model"] == "vis-model"
+        injected = second["messages"][-1]
+        assert injected["role"] == "user"
+        assert injected["images"] == [image]
+
+    def test_route_fn_replaces_client_and_model_per_channel(self):
+        first = _FakeStreamClient(_chat_script())
+        first.api_style = "chat"
+        cloud_client = _FakeStreamClient(
+            [[{"type": "text", "content": "ok cloud"}, {"type": "finish"}]])
+        cloud_client.api_style = "chat"
+        seen = []
+
+        def route(channel):
+            seen.append(channel)
+            return cloud_client, "cloud-model", True
+
+        image = {"media_type": "image/png", "data": "ZZ"}
+        run_agent(first, [{"role": "user", "content": "¿qué veo?"}],
+                  "m1", self._registry(
+                      ToolResult("captura", image=image, channel="cloud")),
+                  emit=lambda t: None, vision_route=route)
+        assert seen == ["cloud"]
+        assert cloud_client.calls[0]["model"] == "cloud-model"
+        assert cloud_client.calls[0]["allow_cloud_images"] is True
+        assert cloud_client.calls[0]["messages"][-1]["images"] == [image]
+
+    def test_history_with_images_skips_injection_honestly(self):
+        client = _FakeStreamClient(_chat_script())
+        client.api_style = "chat"
+        image = {"media_type": "image/png", "data": "ZZ"}
+        history = [{"role": "user", "content": "antes", "images": [image]},
+                   {"role": "user", "content": "¿qué veo?"}]
+        run_agent(client, history, "m1", self._registry(
+            ToolResult("captura", image=image)),
+            emit=lambda t: None, vision_model="vis-model")
+        second = client.calls[1]
+        assert second["model"] == "m1"           # unchanged: no injection
+        assert not any(m.get("images") for m in
+                       second["messages"][-1:])
+
+    def test_plain_string_tool_result_still_works(self):
+        client = _FakeStreamClient(_chat_script())
+        client.api_style = "chat"
+        run_agent(client, [{"role": "user", "content": "hola"}], "m1",
+                  self._registry("resultado simple"),
+                  emit=lambda t: None, vision_model="vis")
+        assert client.calls[1]["model"] == "m1"  # no image -> no switch

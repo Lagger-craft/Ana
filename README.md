@@ -138,6 +138,18 @@ it calls the tool), `system_info`, `web_search` (Tavily key) and Ana's
 own memory tools `memory_save` / `memory_search` (Engram — see
 [Memory (Engram)](#memory-engram)).
 
+### Automatic screenshot tool
+
+When the user asks what is on the screen, Ana can decide to capture it
+herself: the `screenshot` tool runs the SAME identify → policy → grab
+gate as `/screen` (unknown window refuses, sensitive apps stay local),
+attaches the image to the SAME turn (synthetic user message) and the
+route follows the capture's channel — local to Ollama, cloud only for
+`[screen].cloud_apps` matches (that route stays dormant while the free
+cloud quota is exhausted). A conversation that already carries an
+image never gets a second one (the local-only history guard wins and
+says so out loud).
+
 ### Screen context (Umbriel, stage 1)
 
 Punctual screen context for the **Umbriel** compositor, started

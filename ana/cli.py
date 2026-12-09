@@ -304,10 +304,12 @@ def run_repl(
                     emit("tools off")
                 elif arg == "on":
                     tools_on = True
-                    active_registry = registry or _default_registry()
+                    active_registry = registry or _default_registry(
+                        cfg.screen)
                     emit(f"tools on ({', '.join(active_registry.names())})")
                 elif arg == "list":
-                    names = (active_registry or _default_registry()).names()
+                    names = (active_registry or _default_registry(
+                        cfg.screen)).names()
                     emit("tools: " + (", ".join(names) or "(none)"))
                 else:
                     current = "on" if tools_on else "off"
@@ -535,6 +537,8 @@ def _do_turn(cfg, provider, models, model, history, line, emit,
                 client, history, active_model, active_registry,
                 emit=emit, system=system, max_rounds=max_rounds,
                 on_tool=lambda name, args: emit(f"⚙ {name}({args})"),
+                vision_model=cfg.provider(provider).vision_model,
+                vision_route=_vision_route(cfg, history),
             )
         else:
             _plain_stream(history, active_model, system, emit,
@@ -592,8 +596,33 @@ def _turn_client(cfg: Config, provider_name: str,
         cfg, p, allow_cloud_images=allow_cloud_images)
 
 
-def _default_registry() -> ToolRegistry:
-    return build_default_tools()
+def _vision_route(cfg: Config, history: list[dict]):
+    """Route a captured image per its channel (T6 semantics, tool path).
+
+    Returns ``route(channel) -> (client, model, allow_cloud_images)``
+    bound to this session's config and the live history: local
+    captures pin to Ollama + its vision_model, cloud-channel captures
+    (only possible for [screen].cloud_apps matches) pin to
+    screen.cloud_provider/screen.cloud_vision_model with the T8
+    allowance. The history is the SAME list run_agent mutates, so the
+    L19 fallback sees this turn's messages as they stand.
+    """
+    def route(channel: str):
+        route_provider, route_model, allow = screen_route(
+            cfg.screen, [{"part": None, "channel": channel}], False,
+            history=history)
+        provider = cfg.provider(route_provider)
+        client = ProviderClient.from_provider(
+            cfg, provider, allow_cloud_images=allow)
+        model = route_model or provider.vision_model \
+            or provider.default_model
+        return client, model, allow
+
+    return route
+
+
+def _default_registry(screen=None) -> ToolRegistry:
+    return build_default_tools(screen)
 
 
 def _encode_image(file_path: str | Path) -> dict:
@@ -878,9 +907,11 @@ def main(argv: list[str] | None = None) -> int:
                         _turn_client(cfg, provider_name,
                                      allow_cloud_images=allow_cloud),
                         [user_msg],
-                        model, _default_registry(),
+                        model, _default_registry(cfg.screen),
                         emit=lambda t: print(t, end="", flush=True),
                         system=_system_prompt(cfg),
+                        vision_model=p.vision_model,
+                        vision_route=_vision_route(cfg, [user_msg]),
                     )
                     print()
             except (ProviderError, ConfigError, AgentError) as exc:

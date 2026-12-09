@@ -17,7 +17,7 @@ from datetime import datetime, timezone as _timezone
 from zoneinfo import ZoneInfo
 
 from . import memory
-from .agent import Tool, ToolRegistry
+from .agent import Tool, ToolRegistry, ToolResult
 
 TAVILY_URL = "https://api.tavily.com/search"
 
@@ -160,7 +160,36 @@ def _memory_search(args: dict) -> str:
         return f"memoria no disponible: {exc.__class__.__name__}: {exc}"
 
 
-def build_default_tools() -> ToolRegistry:
+def _screenshot_tool(screen):
+    """Factory: the screenshot tool bound to the session's [screen] policy.
+
+    Reuses the exact gate the explicit /screen path uses
+    (``capture_for_context``): identify → policy → grab. A refusal
+    returns honest text with no image; a capture returns a
+    :class:`ToolResult` carrying the image and its routing channel.
+    """
+    from .config import ScreenConfig
+    from .screen import capture_for_context
+
+    def _screenshot(args: dict) -> ToolResult:
+        notes: list[str] = []
+        outcome = capture_for_context(
+            screen if screen is not None else ScreenConfig(),
+            notes.append)
+        note = " ".join(notes).strip()
+        if outcome is None:
+            return ToolResult(
+                note or "No pude capturar la pantalla: no identifiqué "
+                        "la ventana enfocada.")
+        channel, part = outcome
+        text = (note + " Captura adjunta al turno.") if note \
+            else "Captura adjunta al turno."
+        return ToolResult(text, image=part, channel=channel)
+
+    return _screenshot
+
+
+def build_default_tools(screen=None) -> ToolRegistry:
     reg = ToolRegistry()
     reg.register(Tool(
         name="web_search",
@@ -204,6 +233,21 @@ def build_default_tools() -> ToolRegistry:
         description="Return OS/kernel/python/load/CPU info about this machine.",
         parameters={"type": "object", "properties": {}},
         fn=_system_info,
+    ))
+    # Automatic screenshot (port of feat/free-tier-probe-screenshot):
+    # the model decides to capture; the [screen] policy gate decides
+    # IF bytes exist (unknown window refuses), and the channel decides
+    # local vs cloud routing at injection time.
+    reg.register(Tool(
+        name="screenshot",
+        description=(
+            "Capture the current screen (the active monitor) and attach "
+            "the screenshot to this conversation. Use when the user asks "
+            "what is on the screen, what a program is showing or doing, "
+            "or what something looks like. Never store the image in "
+            "memory."),
+        parameters={"type": "object", "properties": {}},
+        fn=_screenshot_tool(screen),
     ))
     # Ana's own Engram-backed memory (namespace: ana-asistente)
     reg.register(Tool(
