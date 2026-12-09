@@ -16,3 +16,6 @@ import pytest
 def _no_live_overlay_fifo(tmp_path, monkeypatch):
     monkeypatch.setattr("ana.waifu.fifo_path",
                         lambda: tmp_path / "waifu.fifo")
+    # the iNiR mascot bridge must never spawn `inir` during tests
+    monkeypatch.setattr("ana.waifu.mascot_say",
+                        lambda *a, **k: False)

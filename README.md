@@ -308,6 +308,12 @@ Notes:
   commands, `ana react "el build terminó"` gives the waifu its line.
 - Start it at login with your desktop's autostart (e.g. KDE System
   Settings › Autostart → command `ana watch`).
+- **iNiR mascot bridge**: every `say` line (chat replies and
+  reactions) is also shown on the iNiR mascot via
+  `inir mascot appearWithLine` (pose `ai-oracle`, right edge), so
+  answers are visible even when the overlay is not running. Requires
+  the mascot enabled (iNiR Settings › Mascot); `ANA_MASCOT=0` opts
+  out, and lines are truncated to 200 chars for the bubble.
 
 ### Keyboard shortcuts (S15)
 

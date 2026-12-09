@@ -21,6 +21,8 @@ import re
 from enum import Enum
 from pathlib import Path
 
+from .mascot import mascot_say   # iNiR mascot bridge for say lines
+
 __all__ = ["WaifuState", "MOOD_NAMES", "parse_event", "parse_mood",
            "parse_monitor", "resolve_asset", "resolve_mood_asset",
            "waifu_dir"]
@@ -244,23 +246,26 @@ def sanitize_for_speech(text: str) -> str:
 def waifu_send(event: dict) -> None:
     """Send one JSON event to the running overlay (if any); never raises.
 
-    The FIFO is created by `ana waifu`; the producers open it
-    non-blocking so a missing overlay is a silent nicety.
+    A ``say`` line also bridges to the iNiR mascot (ana/mascot.py) so
+    answers show up even without the overlay. The FIFO is created by
+    `ana waifu`; the producers open it non-blocking so a missing
+    overlay is a silent nicety.
     """
     import errno
 
+    payload = event
+    if event.get("type") == "say" and isinstance(event.get("text"),
+                                                  str):
+        # the subtitle is speech: never show raw markdown/emojis
+        payload = {**event,
+                   "text": sanitize_for_speech(event["text"])}
+        mascot_say(payload["text"])   # iNiR mascot bridge, fail-silent
     path = fifo_path()
     try:
         fd = os.open(path, os.O_WRONLY | os.O_NONBLOCK)
     except OSError:
         return  # nobody listening (overlay not running)
     try:
-        payload = event
-        if event.get("type") == "say" and isinstance(event.get("text"),
-                                                     str):
-            # the subtitle is speech: never show raw markdown/emojis
-            payload = {**event,
-                       "text": sanitize_for_speech(event["text"])}
         os.write(fd, (json.dumps(payload) + "\n").encode())
     except OSError as exc:
         if exc.errno == errno.ENXIO:
