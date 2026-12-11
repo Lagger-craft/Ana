@@ -1,5 +1,9 @@
 # Ana — waifu virtual assistant for Linux (Wayland)
 
+> **Status: discontinued (2026-12-11).** Active development has stopped;
+> the repository is kept as-is for reference and receives no further
+> updates.
+
 Ana is a personal AI assistant, tested daily on **Void Linux + KDE
 Plasma 6 (Wayland, kwin_wayland)**. Arch Linux (Omarchy + Hyprland),
 labwc and Niri remain supported as alternative compositor targets —
